@@ -5,6 +5,10 @@ __pycache__/
 
 # C extensions
 *.so
+work_dirs/
+visualization/
+data/
+docs/
 
 # Distribution / packaging
 .Python

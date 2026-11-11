@@ -5,13 +5,14 @@ import mmcv
 import numpy as np
 import torch
 import torch.distributed as dist
-from mmcv.parallel import MMDataParallel, MMDistributedDataParallel
+from mmcv.parallel import MMDataParallel
 from mmcv.runner import (DistSamplerSeedHook, EpochBasedRunner, OptimizerHook,
                          get_dist_info)
 from mmcv.utils import digit_version
 
 from mmpose.core import DistEvalHook, EvalHook, build_optimizers
-from mmpose.core.distributed_wrapper import DistributedDataParallelWrapper
+from mmpose.core.distributed_wrapper import (DistributedDataParallelWrapper,
+                                           MMDistributedDataParallel)
 from mmpose.datasets import build_dataloader, build_dataset
 from mmpose.utils import get_root_logger
 

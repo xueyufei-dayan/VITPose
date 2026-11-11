@@ -2,12 +2,35 @@
 import torch
 import torch.nn as nn
 from mmcv.parallel import MODULE_WRAPPERS as MMCV_MODULE_WRAPPERS
-from mmcv.parallel import MMDistributedDataParallel
+from mmcv.parallel import MMDistributedDataParallel as MMCVDistributedDataParallel
 from mmcv.parallel.scatter_gather import scatter_kwargs
-from mmcv.utils import Registry
+from mmcv.utils import TORCH_VERSION, Registry, digit_version
 from torch.cuda._utils import _get_device_index
 
 MODULE_WRAPPERS = Registry('module wrapper', parent=MMCV_MODULE_WRAPPERS)
+
+
+class MMDistributedDataParallel(MMCVDistributedDataParallel):
+    """Unpack MMCV DataContainers before entering PyTorch's DDP forward.
+
+    Recent PyTorch versions move inputs with an internal ``_to_kwargs``
+    function instead of MMCV's ``to_kwargs`` override. Explicitly scattering
+    here preserves DataContainer support while retaining DDP's forward hooks
+    and synchronization. MMCV's train_step/val_step already scatter inputs.
+    """
+
+    def forward(self, *inputs, **kwargs):
+        inputs, kwargs = self.scatter(inputs, kwargs, self.device_ids or [-1])
+        return super().forward(*inputs[0], **kwargs[0])
+
+    def scatter(self, inputs, kwargs, device_ids):
+        # PyTorch 2.x's CUDA copy-stream helper expects torch.device objects;
+        # old MMCV forwards integer GPU IDs to it for stacked DataContainers.
+        if (digit_version(TORCH_VERSION) >= digit_version('2.0.0')
+                and device_ids != [-1]):
+            device_ids = [torch.device('cuda', device) if isinstance(device, int)
+                          else device for device in device_ids]
+        return super().scatter(inputs, kwargs, device_ids)
 
 
 @MODULE_WRAPPERS.register_module()

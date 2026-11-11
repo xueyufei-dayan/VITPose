@@ -1,0 +1,118 @@
+"""Run the trained COCO pose model using existing GoPro person detections."""
+import argparse
+import json
+import os
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from mmpose.apis import (inference_top_down_pose_model, init_pose_model,
+                         vis_pose_result)
+from mmpose.datasets import DatasetInfo
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--input', type=Path, default=Path(
+        '/data_hdd/xueyufei/data/gopro/GX010172'))
+    parser.add_argument('--config', default='configs/body/2d_kpt_sview_rgb_img/'
+                        'topdown_heatmap/coco/ViTPose_base_coco_256x192.py')
+    parser.add_argument('--checkpoint', default=
+                        'work_dirs/ViTPose_base_coco_256x192/epoch_70.pth')
+    parser.add_argument('--detections', type=Path,
+                        help='Existing vitpose_output/keypoints.json; only boxes are reused')
+    parser.add_argument('--output', type=Path, default=Path('visualization/GX010172'))
+    parser.add_argument('--device', default='cpu')
+    parser.add_argument('--stride', type=int, default=1)
+    parser.add_argument('--max-frames', type=int, default=0, help='0 means all')
+    parser.add_argument('--fps', type=float, default=30,
+                        help='Source image sequence FPS')
+    parser.add_argument('--max-width', type=int, default=1280)
+    parser.add_argument('--kpt-thr', type=float, default=0.3)
+    parser.add_argument('--bbox-thr', type=float, default=0.5)
+    parser.add_argument('--save-images', action='store_true')
+    args = parser.parse_args()
+    if (args.stride < 1 or args.max_frames < 0 or args.fps <= 0
+            or args.max_width < 2):
+        parser.error('stride >= 1, max-frames >= 0, fps > 0, max-width >= 2 required')
+
+    detection_file = args.detections or args.input / 'vitpose_output/keypoints.json'
+    with detection_file.open() as f:
+        detections = json.load(f)
+    by_name = {}
+    for item in detections['items']:
+        for frame in item['frames']:
+            by_name[Path(frame['image']).name] = frame
+    images = sorted((args.input / 'camera_front').glob('*.png'))[::args.stride]
+    if args.max_frames:
+        images = images[:args.max_frames]
+    if not images:
+        raise RuntimeError('No PNG images found in camera_front')
+    missing = [p.name for p in images if p.name not in by_name]
+    if missing:
+        raise RuntimeError(f'Missing detection records for {len(missing)} images: {missing[:3]}')
+
+    # This checkpoint was produced by our own training run (legacy MMCV format).
+    os.environ['TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD'] = '1'
+    model = init_pose_model(args.config, args.checkpoint, device=args.device)
+    dataset = model.cfg.data.test.type
+    info = DatasetInfo(model.cfg.data.test.dataset_info)
+    args.output.mkdir(parents=True, exist_ok=True)
+    if args.save_images:
+        (args.output / 'images').mkdir(exist_ok=True)
+    writer = None
+    size = None
+    count = 0
+    try:
+        with (args.output / 'keypoints.jsonl').open('w') as results:
+            for path in images:
+                img = cv2.imread(str(path))
+                if img is None:
+                    raise RuntimeError(f'Cannot read {path}')
+                people = []
+                for person in by_name[path.name]['people']:
+                    bbox = np.asarray(person['bbox_xyxy_score'], dtype=np.float32)
+                    if bbox[4] >= args.bbox_thr:
+                        people.append({'bbox': bbox})
+                poses = []
+                if people:
+                    poses, _ = inference_top_down_pose_model(
+                        model, img, people, format='xyxy', dataset=dataset,
+                        dataset_info=info, bbox_thr=args.bbox_thr)
+                vis = vis_pose_result(
+                    model, img, poses, dataset=dataset, dataset_info=info,
+                    kpt_score_thr=args.kpt_thr, radius=5, thickness=3, show=False)
+                results.write(json.dumps({
+                    'image': str(path),
+                    'people': [{'bbox_xyxy_score': p['bbox'].tolist(),
+                                'keypoints': p['keypoints'].tolist()} for p in poses]
+                }) + '\n')
+                if size is None:
+                    h, w = vis.shape[:2]
+                    scale = min(1., args.max_width / w)
+                    size = (max(2, int(w * scale) // 2 * 2),
+                            max(2, int(h * scale) // 2 * 2))
+                    writer = cv2.VideoWriter(
+                        str(args.output / 'pose.mp4'), cv2.VideoWriter_fourcc(*'mp4v'),
+                        args.fps / args.stride, size)
+                    if not writer.isOpened():
+                        raise RuntimeError('Cannot create output video')
+                vis = cv2.resize(vis, size)
+                writer.write(vis)
+                if args.save_images:
+                    target = args.output / 'images' / (path.stem + '.jpg')
+                    if not cv2.imwrite(str(target), vis):
+                        raise RuntimeError(f'Cannot write {target}')
+                count += 1
+                if count == 1 or count % 25 == 0:
+                    print(f'[{count}/{len(images)}] {path.name}: {len(poses)} people',
+                          flush=True)
+    finally:
+        if writer is not None:
+            writer.release()
+    print(f'Done: {count} frames, outputs: {args.output.resolve()}', flush=True)
+
+
+if __name__ == '__main__':
+    main()
