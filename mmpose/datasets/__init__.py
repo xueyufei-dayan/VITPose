@@ -17,11 +17,13 @@ from .datasets import (  # isort:skip
     OneHand10KDataset, PanopticDataset, TopDownAicDataset, TopDownCocoDataset,
     TopDownCocoWholeBodyDataset, TopDownCrowdPoseDataset,
     TopDownFreiHandDataset, TopDownH36MDataset, TopDownJhmdbDataset,
+    TopDownKeypointTaskDataset,
     TopDownMhpDataset, TopDownMpiiDataset, TopDownMpiiTrbDataset,
     TopDownOCHumanDataset, TopDownOneHand10KDataset, TopDownPanopticDataset,
     TopDownPoseTrack18Dataset, TopDownPoseTrack18VideoDataset)
 
 __all__ = [
+    'TopDownKeypointTaskDataset',
     'TopDownCocoDataset', 'BottomUpCocoDataset', 'BottomUpMhpDataset',
     'BottomUpAicDataset', 'BottomUpCocoWholeBodyDataset', 'TopDownMpiiDataset',
     'TopDownMpiiTrbDataset', 'OneHand10KDataset', 'PanopticDataset',

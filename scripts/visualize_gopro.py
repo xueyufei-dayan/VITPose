@@ -1,4 +1,4 @@
-"""Run the trained COCO pose model using existing GoPro person detections."""
+"""Run GoPro pose inference with detections or an egocentric full-frame box."""
 import argparse
 import json
 import os
@@ -22,6 +22,8 @@ def main():
                         'work_dirs/ViTPose_base_coco_256x192/epoch_70.pth')
     parser.add_argument('--detections', type=Path,
                         help='Existing vitpose_output/keypoints.json; only boxes are reused')
+    parser.add_argument('--full-frame', action='store_true',
+                        help='Predict own limbs from the full image, without a detector')
     parser.add_argument('--output', type=Path, default=Path('visualization/GX010172'))
     parser.add_argument('--device', default='cpu')
     parser.add_argument('--stride', type=int, default=1)
@@ -37,19 +39,22 @@ def main():
             or args.max_width < 2):
         parser.error('stride >= 1, max-frames >= 0, fps > 0, max-width >= 2 required')
 
-    detection_file = args.detections or args.input / 'vitpose_output/keypoints.json'
-    with detection_file.open() as f:
-        detections = json.load(f)
     by_name = {}
-    for item in detections['items']:
-        for frame in item['frames']:
-            by_name[Path(frame['image']).name] = frame
-    images = sorted((args.input / 'camera_front').glob('*.png'))[::args.stride]
+    if not args.full_frame:
+        detection_file = args.detections or args.input / 'vitpose_output/keypoints.json'
+        with detection_file.open() as f:
+            detections = json.load(f)
+        for item in detections['items']:
+            for frame in item['frames']:
+                by_name[Path(frame['image']).name] = frame
+    image_dir = (args.input / 'camera_front'
+                 if (args.input / 'camera_front').is_dir() else args.input)
+    images = sorted(image_dir.glob('*.png'))[::args.stride]
     if args.max_frames:
         images = images[:args.max_frames]
     if not images:
         raise RuntimeError('No PNG images found in camera_front')
-    missing = [p.name for p in images if p.name not in by_name]
+    missing = [p.name for p in images if not args.full_frame and p.name not in by_name]
     if missing:
         raise RuntimeError(f'Missing detection records for {len(missing)} images: {missing[:3]}')
 
@@ -71,7 +76,12 @@ def main():
                 if img is None:
                     raise RuntimeError(f'Cannot read {path}')
                 people = []
-                for person in by_name[path.name]['people']:
+                if args.full_frame:
+                    h, w = img.shape[:2]
+                    # xyxy -> xywh uses +1, matching the training full-image box.
+                    people.append({'bbox': np.array([0, 0, w - 1, h - 1, 1.],
+                                                    dtype=np.float32)})
+                for person in by_name.get(path.name, {}).get('people', []):
                     bbox = np.asarray(person['bbox_xyxy_score'], dtype=np.float32)
                     if bbox[4] >= args.bbox_thr:
                         people.append({'bbox': bbox})
@@ -80,13 +90,32 @@ def main():
                     poses, _ = inference_top_down_pose_model(
                         model, img, people, format='xyxy', dataset=dataset,
                         dataset_info=info, bbox_thr=args.bbox_thr)
+                visual_poses = poses
+                if args.full_frame:
+                    visual_poses = []
+                    for pose in poses:
+                        visual_pose = dict(pose, keypoints=pose['keypoints'].copy())
+                        visual_pose['keypoints'][:5, 2] = 0
+                        visual_pose['keypoints'][11:, 2] = 0
+                        visual_poses.append(visual_pose)
                 vis = vis_pose_result(
-                    model, img, poses, dataset=dataset, dataset_info=info,
+                    model, img, visual_poses, dataset=dataset, dataset_info=info,
                     kpt_score_thr=args.kpt_thr, radius=5, thickness=3, show=False)
+                for pose in poses:
+                    for point, truncated in zip(
+                            pose['keypoints'], pose.get('truncated', [])):
+                        if truncated == 1 and point[2] >= args.kpt_thr:
+                            cv2.drawMarker(vis, tuple(np.rint(point[:2]).astype(int)),
+                                           (0, 0, 255), cv2.MARKER_TILTED_CROSS,
+                                           markerSize=16, thickness=3)
                 results.write(json.dumps({
                     'image': str(path),
-                    'people': [{'bbox_xyxy_score': p['bbox'].tolist(),
-                                'keypoints': p['keypoints'].tolist()} for p in poses]
+                    'people': [dict(
+                        bbox_xyxy_score=p['bbox'].tolist(),
+                        keypoints=p['keypoints'].tolist(),
+                        **({k: p[k].tolist() for k in
+                            ('truncation_prob', 'truncated')}
+                           if 'truncation_prob' in p else {})) for p in poses]
                 }) + '\n')
                 if size is None:
                     h, w = vis.shape[:2]

@@ -19,12 +19,14 @@ from .mesh import (MeshAdversarialDataset, MeshH36MDataset, MeshMixDataset,
 from .top_down import (TopDownAicDataset, TopDownCocoDataset,
                        TopDownCocoWholeBodyDataset, TopDownCrowdPoseDataset,
                        TopDownH36MDataset, TopDownHalpeDataset,
-                       TopDownJhmdbDataset, TopDownMhpDataset,
+                       TopDownJhmdbDataset, TopDownKeypointTaskDataset,
+                       TopDownMhpDataset,
                        TopDownMpiiDataset, TopDownMpiiTrbDataset,
                        TopDownOCHumanDataset, TopDownPoseTrack18Dataset,
                        TopDownPoseTrack18VideoDataset)
 
 __all__ = [
+    'TopDownKeypointTaskDataset',
     'TopDownCocoDataset', 'BottomUpCocoDataset', 'BottomUpMhpDataset',
     'BottomUpAicDataset', 'BottomUpCocoWholeBodyDataset', 'TopDownMpiiDataset',
     'TopDownMpiiTrbDataset', 'OneHand10KDataset', 'PanopticDataset',

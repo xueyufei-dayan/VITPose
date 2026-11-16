@@ -3,6 +3,8 @@ import warnings
 
 import mmcv
 import numpy as np
+import torch.nn as nn
+import torch.nn.functional as F
 from mmcv.image import imwrite
 from mmcv.utils.misc import deprecated_api_warning
 from mmcv.visualization.image import imshow
@@ -32,6 +34,10 @@ class TopDown(BasePose):
         pretrained (str): Path to the pretrained models.
         loss_pose (None): Deprecated arguments. Please use
             `loss_keypoint` for heads instead.
+        truncation_head (dict | None): Optional per-joint truncation classifier.
+        backbone_trainable_blocks (int | None): Train only this many trailing
+            ViT blocks and the final norm. Zero freezes the entire backbone;
+            None preserves the backbone's default training behavior.
     """
 
     def __init__(self,
@@ -41,7 +47,9 @@ class TopDown(BasePose):
                  train_cfg=None,
                  test_cfg=None,
                  pretrained=None,
-                 loss_pose=None):
+                 loss_pose=None,
+                 truncation_head=None,
+                 backbone_trainable_blocks=None):
         super().__init__()
         self.fp16_enabled = False
 
@@ -68,6 +76,52 @@ class TopDown(BasePose):
             self.keypoint_head = builder.build_head(keypoint_head)
 
         self.init_weights(pretrained=pretrained)
+        self.backbone_trainable_blocks = backbone_trainable_blocks
+        if backbone_trainable_blocks is not None:
+            blocks = getattr(self.backbone, 'blocks', None)
+            if blocks is None or not 0 <= backbone_trainable_blocks <= len(blocks):
+                raise ValueError('backbone_trainable_blocks requires a valid ViT block count')
+            for parameter in self.backbone.parameters():
+                parameter.requires_grad = False
+            if backbone_trainable_blocks:
+                for block in blocks[-backbone_trainable_blocks:]:
+                    for parameter in block.parameters():
+                        parameter.requires_grad = True
+                for parameter in self.backbone.last_norm.parameters():
+                    parameter.requires_grad = True
+        if truncation_head is not None:
+            self.truncation_head = nn.Linear(
+                truncation_head['in_channels'],
+                truncation_head.get('num_joints', 17))
+            self.truncation_loss_weight = truncation_head.get('loss_weight', 1.)
+            self.truncation_joints = truncation_head.get(
+                'joint_indices', list(range(truncation_head.get('num_joints', 17))))
+
+    def train(self, mode=True):
+        super().train(mode)
+        if self.backbone_trainable_blocks is not None:
+            self.backbone.eval()
+            if mode and self.backbone_trainable_blocks:
+                for block in self.backbone.blocks[-self.backbone_trainable_blocks:]:
+                    block.train()
+                self.backbone.last_norm.train()
+        return self
+
+    def _truncation_logits(self, features):
+        """Classify truncation independently of heatmap confidence."""
+        if isinstance(features, (list, tuple)):
+            features = features[-1]
+        return self.truncation_head(features.mean(dim=(-2, -1)))
+
+    @staticmethod
+    def _truncation_loss(logits, img_metas):
+        labels = logits.new_tensor(np.asarray([
+            meta.get('truncation', [-1] * logits.shape[1])
+            for meta in img_metas]))
+        known = labels >= 0
+        loss = F.binary_cross_entropy_with_logits(
+            logits, labels.clamp(min=0), reduction='none')
+        return (loss * known).sum() / known.sum().clamp(min=1)
 
     @property
     def with_neck(self):
@@ -145,11 +199,16 @@ class TopDown(BasePose):
         output = self.backbone(img)
         if self.with_neck:
             output = self.neck(output)
+        truncation_logits = (self._truncation_logits(output)
+                             if hasattr(self, 'truncation_head') else None)
         if self.with_keypoint:
             output = self.keypoint_head(output)
 
         # if return loss
         losses = dict()
+        if truncation_logits is not None:
+            losses['truncation_loss'] = self.truncation_loss_weight * (
+                self._truncation_loss(truncation_logits, img_metas))
         if self.with_keypoint:
             keypoint_losses = self.keypoint_head.get_loss(
                 output, target, target_weight)
@@ -172,6 +231,8 @@ class TopDown(BasePose):
         features = self.backbone(img)
         if self.with_neck:
             features = self.neck(features)
+        truncation_prob = (self._truncation_logits(features).sigmoid()
+                           if hasattr(self, 'truncation_head') else None)
         if self.with_keypoint:
             output_heatmap = self.keypoint_head.inference_model(
                 features, flip_pairs=None)
@@ -181,6 +242,13 @@ class TopDown(BasePose):
             features_flipped = self.backbone(img_flipped)
             if self.with_neck:
                 features_flipped = self.neck(features_flipped)
+            if truncation_prob is not None:
+                flipped_prob = self._truncation_logits(
+                    features_flipped).sigmoid()
+                order = list(range(flipped_prob.shape[1]))
+                for left, right in img_metas[0]['flip_pairs']:
+                    order[left], order[right] = order[right], order[left]
+                truncation_prob = (truncation_prob + flipped_prob[:, order]) / 2
             if self.with_keypoint:
                 output_flipped_heatmap = self.keypoint_head.inference_model(
                     features_flipped, img_metas[0]['flip_pairs'])
@@ -196,6 +264,15 @@ class TopDown(BasePose):
                 output_heatmap = None
 
             result['output_heatmap'] = output_heatmap
+
+        if truncation_prob is not None:
+            result['truncation_prob'] = truncation_prob.detach().cpu().numpy()
+            unknown = [i for i in range(truncation_prob.shape[1])
+                       if i not in self.truncation_joints]
+            result['truncation_prob'][:, unknown] = -1
+            result['truncated'] = np.where(
+                result['truncation_prob'] < 0, -1,
+                (result['truncation_prob'] >= 0.5).astype(np.int64))
 
         return result
 

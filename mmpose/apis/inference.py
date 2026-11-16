@@ -117,7 +117,8 @@ def _inference_single_pose_model(model,
                                  bboxes,
                                  dataset='TopDownCocoDataset',
                                  dataset_info=None,
-                                 return_heatmap=False):
+                                 return_heatmap=False,
+                                 return_truncation=False):
     """Inference human bounding boxes.
 
     Note:
@@ -289,6 +290,9 @@ def _inference_single_pose_model(model,
             return_loss=False,
             return_heatmap=return_heatmap)
 
+    if return_truncation:
+        return (result['preds'], result['output_heatmap'],
+                result.get('truncation_prob'))
     return result['preds'], result['output_heatmap']
 
 
@@ -397,13 +401,14 @@ def inference_top_down_pose_model(model,
 
     with OutputHook(model, outputs=outputs, as_tensor=False) as h:
         # poses is results['pred'] # N x 17x 3
-        poses, heatmap = _inference_single_pose_model(
+        poses, heatmap, truncation_prob = _inference_single_pose_model(
             model,
             img_or_path,
             bboxes_xywh,
             dataset=dataset,
             dataset_info=dataset_info,
-            return_heatmap=return_heatmap)
+            return_heatmap=return_heatmap,
+            return_truncation=True)
 
         if return_heatmap:
             h.layer_outputs['heatmap'] = heatmap
@@ -418,6 +423,12 @@ def inference_top_down_pose_model(model,
         pose_result['keypoints'] = pose
         pose_result['bbox'] = bbox_xyxy
         pose_results.append(pose_result)
+
+    if truncation_prob is not None:
+        for pose_result, probability in zip(pose_results, truncation_prob):
+            pose_result['truncation_prob'] = probability
+            pose_result['truncated'] = np.where(
+                probability < 0, -1, (probability >= 0.5).astype(np.int64))
 
     return pose_results, returned_outputs
 

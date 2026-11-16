@@ -58,6 +58,11 @@ class TopDownRandomFlip:
         results['joints_3d_visible'] = joints_3d_visible
         results['center'] = center
         results['flipped'] = flipped
+        if flipped and 'truncation' in results:
+            labels = results['truncation'].copy()
+            for left, right in results['ann_info']['flip_pairs']:
+                labels[left], labels[right] = labels[right], labels[left]
+            results['truncation'] = labels
 
         return results
 
