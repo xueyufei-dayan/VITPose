@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+from datetime import datetime
 from pathlib import Path
 
 import cv2
@@ -10,6 +11,28 @@ import numpy as np
 from mmpose.apis import (inference_top_down_pose_model, init_pose_model,
                          vis_pose_result)
 from mmpose.datasets import DatasetInfo
+
+
+PRELABEL_ATTR_CONFIG = {'level2': [{'name': 'occlusion', 'note': '遮挡', 'enum': [0, 1], 'values': [{'name': 'occlusion', 'note': '遮挡', 'default': 0}], 'default': 'occlusion', 'options': ['occlusion'], 'default_value': 0}, {'name': 'truncation', 'note': '截断', 'enum': [0, 1], 'values': [{'name': 'truncation', 'note': '截断', 'default': 0}], 'default': 'truncation', 'options': ['truncation'], 'default_value': 0}], 'level3': [{'name': 'difficulty', 'note': '难易程度', 'enum': [0, 1, 2], 'values': [{'name': 'difficulty', 'note': '难易程度', 'default': 0}], 'default': 'difficulty', 'options': ['difficulty'], 'default_value': 0}], 'level1': [{'id': '16', 'name': 'left_shoulder_16', 'note': '左肩'}, {'id': '17', 'name': 'right_shoulder_17', 'note': '右肩'}, {'id': '18', 'name': 'left_elbow_18', 'note': '左肘'}, {'id': '19', 'name': 'right_elbow_19', 'note': '右肘'}, {'id': '20', 'name': 'left_wrist_20', 'note': '左腕'}, {'id': '21', 'name': 'right_wrist_21', 'note': '右腕'}]}
+
+
+def make_prelabel_frame(path, image_shape, poses, frame_index):
+    """Export COCO joints 5–10 using the annotation tool's six categories."""
+    instances = []
+    for pose in poses:
+        truncated = pose.get('truncated', [0] * 17)
+        for joint, category in zip(range(5, 11), PRELABEL_ATTR_CONFIG['level1']):
+            point = pose['keypoints'][joint]
+            instances.append(dict(
+                category=category['name'], category_id=category['id'],
+                x=float(point[0]), y=float(point[1]),
+                attrs={'level_2': {'occlusion': 0,
+                                   'truncation': int(truncated[joint])},
+                       'level_3': {'difficulty': 0}}))
+    height, width = image_shape[:2]
+    return dict(frame_index=frame_index, file_name=path.name,
+                width=width, height=height, annotated=bool(instances),
+                instances=instances)
 
 
 def main():
@@ -49,11 +72,13 @@ def main():
                 by_name[Path(frame['image']).name] = frame
     image_dir = (args.input / 'camera_front'
                  if (args.input / 'camera_front').is_dir() else args.input)
-    images = sorted(image_dir.glob('*.png'))[::args.stride]
+    images = sorted(p for p in image_dir.iterdir()
+                    if p.is_file() and p.suffix.lower() in
+                    {'.png', '.jpg', '.jpeg'})[::args.stride]
     if args.max_frames:
         images = images[:args.max_frames]
     if not images:
-        raise RuntimeError('No PNG images found in camera_front')
+        raise RuntimeError(f'No PNG/JPG images found in {image_dir}')
     missing = [p.name for p in images if not args.full_frame and p.name not in by_name]
     if missing:
         raise RuntimeError(f'Missing detection records for {len(missing)} images: {missing[:3]}')
@@ -63,83 +88,87 @@ def main():
     model = init_pose_model(args.config, args.checkpoint, device=args.device)
     dataset = model.cfg.data.test.type
     info = DatasetInfo(model.cfg.data.test.dataset_info)
+    # Keep link colors aligned when hiding the connection between shoulders.
+    visible_links = [i for i, link in enumerate(info.skeleton)
+                     if set(link) != {5, 6}]
+    info.skeleton = [info.skeleton[i] for i in visible_links]
+    info.pose_link_color = info.pose_link_color[visible_links]
     args.output.mkdir(parents=True, exist_ok=True)
     if args.save_images:
         (args.output / 'images').mkdir(exist_ok=True)
     writer = None
     size = None
     count = 0
+    frames = []
     try:
-        with (args.output / 'keypoints.jsonl').open('w') as results:
-            for path in images:
-                img = cv2.imread(str(path))
-                if img is None:
-                    raise RuntimeError(f'Cannot read {path}')
-                people = []
-                if args.full_frame:
-                    h, w = img.shape[:2]
-                    # xyxy -> xywh uses +1, matching the training full-image box.
-                    people.append({'bbox': np.array([0, 0, w - 1, h - 1, 1.],
-                                                    dtype=np.float32)})
-                for person in by_name.get(path.name, {}).get('people', []):
-                    bbox = np.asarray(person['bbox_xyxy_score'], dtype=np.float32)
-                    if bbox[4] >= args.bbox_thr:
-                        people.append({'bbox': bbox})
-                poses = []
-                if people:
-                    poses, _ = inference_top_down_pose_model(
-                        model, img, people, format='xyxy', dataset=dataset,
-                        dataset_info=info, bbox_thr=args.bbox_thr)
-                visual_poses = poses
-                if args.full_frame:
-                    visual_poses = []
-                    for pose in poses:
-                        visual_pose = dict(pose, keypoints=pose['keypoints'].copy())
-                        visual_pose['keypoints'][:5, 2] = 0
-                        visual_pose['keypoints'][11:, 2] = 0
-                        visual_poses.append(visual_pose)
-                vis = vis_pose_result(
-                    model, img, visual_poses, dataset=dataset, dataset_info=info,
-                    kpt_score_thr=args.kpt_thr, radius=5, thickness=3, show=False)
+        for path in images:
+            img = cv2.imread(str(path))
+            if img is None:
+                raise RuntimeError(f'Cannot read {path}')
+            people = []
+            if args.full_frame:
+                h, w = img.shape[:2]
+                # xyxy -> xywh uses +1, matching the training full-image box.
+                people.append({'bbox': np.array([0, 0, w - 1, h - 1, 1.],
+                                                dtype=np.float32)})
+            for person in by_name.get(path.name, {}).get('people', []):
+                bbox = np.asarray(person['bbox_xyxy_score'], dtype=np.float32)
+                if bbox[4] >= args.bbox_thr:
+                    people.append({'bbox': bbox})
+            poses = []
+            if people:
+                poses, _ = inference_top_down_pose_model(
+                    model, img, people, format='xyxy', dataset=dataset,
+                    dataset_info=info, bbox_thr=args.bbox_thr)
+            visual_poses = poses
+            if args.full_frame:
+                visual_poses = []
                 for pose in poses:
-                    for point, truncated in zip(
-                            pose['keypoints'], pose.get('truncated', [])):
-                        if truncated == 1 and point[2] >= args.kpt_thr:
-                            cv2.drawMarker(vis, tuple(np.rint(point[:2]).astype(int)),
-                                           (0, 0, 255), cv2.MARKER_TILTED_CROSS,
-                                           markerSize=16, thickness=3)
-                results.write(json.dumps({
-                    'image': str(path),
-                    'people': [dict(
-                        bbox_xyxy_score=p['bbox'].tolist(),
-                        keypoints=p['keypoints'].tolist(),
-                        **({k: p[k].tolist() for k in
-                            ('truncation_prob', 'truncated')}
-                           if 'truncation_prob' in p else {})) for p in poses]
-                }) + '\n')
-                if size is None:
-                    h, w = vis.shape[:2]
-                    scale = min(1., args.max_width / w)
-                    size = (max(2, int(w * scale) // 2 * 2),
-                            max(2, int(h * scale) // 2 * 2))
-                    writer = cv2.VideoWriter(
-                        str(args.output / 'pose.mp4'), cv2.VideoWriter_fourcc(*'mp4v'),
-                        args.fps / args.stride, size)
-                    if not writer.isOpened():
-                        raise RuntimeError('Cannot create output video')
-                vis = cv2.resize(vis, size)
-                writer.write(vis)
-                if args.save_images:
-                    target = args.output / 'images' / (path.stem + '.jpg')
-                    if not cv2.imwrite(str(target), vis):
-                        raise RuntimeError(f'Cannot write {target}')
-                count += 1
-                if count == 1 or count % 25 == 0:
-                    print(f'[{count}/{len(images)}] {path.name}: {len(poses)} people',
-                          flush=True)
+                    visual_pose = dict(pose, keypoints=pose['keypoints'].copy())
+                    visual_pose['keypoints'][:5, 2] = 0
+                    visual_pose['keypoints'][11:, 2] = 0
+                    visual_poses.append(visual_pose)
+            vis = vis_pose_result(
+                model, img, visual_poses, dataset=dataset, dataset_info=info,
+                kpt_score_thr=args.kpt_thr, radius=5, thickness=3, show=False)
+            for pose in poses:
+                for point, truncated in zip(
+                        pose['keypoints'], pose.get('truncated', [])):
+                    if truncated == 1 and point[2] >= args.kpt_thr:
+                        cv2.drawMarker(vis, tuple(np.rint(point[:2]).astype(int)),
+                                       (0, 0, 255), cv2.MARKER_TILTED_CROSS,
+                                       markerSize=16, thickness=3)
+            frames.append(make_prelabel_frame(
+                path, img.shape, poses, count * args.stride))
+            if size is None:
+                h, w = vis.shape[:2]
+                scale = min(1., args.max_width / w)
+                size = (max(2, int(w * scale) // 2 * 2),
+                        max(2, int(h * scale) // 2 * 2))
+                writer = cv2.VideoWriter(
+                    str(args.output / 'pose.mp4'), cv2.VideoWriter_fourcc(*'mp4v'),
+                    args.fps / args.stride, size)
+                if not writer.isOpened():
+                    raise RuntimeError('Cannot create output video')
+            vis = cv2.resize(vis, size)
+            writer.write(vis)
+            if args.save_images:
+                target = args.output / 'images' / (path.stem + '.jpg')
+                if not cv2.imwrite(str(target), vis):
+                    raise RuntimeError(f'Cannot write {target}')
+            count += 1
+            if count == 1 or count % 25 == 0:
+                print(f'[{count}/{len(images)}] {path.name}: {len(poses)} people',
+                      flush=True)
     finally:
         if writer is not None:
             writer.release()
+    prelabel = dict(version='prelabel-v1.0', label_version='prelabel',
+                    attr_config=PRELABEL_ATTR_CONFIG,
+                    exported_at=datetime.now().astimezone().isoformat(timespec='seconds'),
+                    frames=frames)
+    with (args.output / 'keypoints.json').open('w', encoding='utf-8') as results:
+        json.dump(prelabel, results, ensure_ascii=False, indent=2, allow_nan=False)
     print(f'Done: {count} frames, outputs: {args.output.resolve()}', flush=True)
 
 

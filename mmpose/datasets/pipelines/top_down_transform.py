@@ -64,6 +64,13 @@ class TopDownRandomFlip:
                 labels[left], labels[right] = labels[right], labels[left]
             results['truncation'] = labels
 
+        if flipped and 'hand_boxes' in results:
+            boxes = results['hand_boxes'].copy()
+            width = img.shape[1] if not isinstance(img, list) else img[0].shape[1]
+            boxes[:, 0] = width - boxes[:, 0] - boxes[:, 2]
+            results['hand_boxes'] = boxes[[1, 0]]
+            results['hand_label'] = results['hand_label'][[1, 0]].copy()
+
         return results
 
 
@@ -254,6 +261,32 @@ class TopDownAffine:
         results['img'] = img
         results['joints_3d'] = joints_3d
         results['joints_3d_visible'] = joints_3d_visible
+
+        if 'hand_boxes' in results:
+            boxes = results['hand_boxes'].copy()
+            labels = results['hand_label'].copy()
+            transformed = np.zeros((2, 4), dtype=np.float32)
+            for i, (x, y, w, h) in enumerate(boxes):
+                if labels[i] != 1:
+                    continue
+                corners = np.array([[x, y], [x + w, y],
+                                    [x, y + h], [x + w, y + h]],
+                                   dtype=np.float32)
+                if self.use_udp:
+                    corners = warp_affine_joints(corners, trans)
+                else:
+                    corners = np.asarray([affine_transform(point, trans)
+                                          for point in corners])
+                lo, hi = corners.min(axis=0), corners.max(axis=0)
+                transformed[i] = [lo[0], lo[1], hi[0] - lo[0], hi[1] - lo[1]]
+            out_w, out_h = image_size
+            transformed[:, [0, 2]] /= out_w
+            transformed[:, [1, 3]] /= out_h
+            cxcywh = transformed.copy()
+            cxcywh[:, 0] += cxcywh[:, 2] / 2
+            cxcywh[:, 1] += cxcywh[:, 3] / 2
+            results['hand_box_target'] = cxcywh
+            results['hand_label'] = labels
 
         return results
 

@@ -17,6 +17,7 @@ from .hand import (FreiHandDataset, HandCocoWholeBodyDataset,
 from .mesh import (MeshAdversarialDataset, MeshH36MDataset, MeshMixDataset,
                    MoshDataset)
 from .top_down import (TopDownAicDataset, TopDownCocoDataset,
+                       TopDownCocoHandDetectionDataset,
                        TopDownCocoWholeBodyDataset, TopDownCrowdPoseDataset,
                        TopDownH36MDataset, TopDownHalpeDataset,
                        TopDownJhmdbDataset, TopDownKeypointTaskDataset,
@@ -27,7 +28,8 @@ from .top_down import (TopDownAicDataset, TopDownCocoDataset,
 
 __all__ = [
     'TopDownKeypointTaskDataset',
-    'TopDownCocoDataset', 'BottomUpCocoDataset', 'BottomUpMhpDataset',
+    'TopDownCocoDataset', 'TopDownCocoHandDetectionDataset',
+    'BottomUpCocoDataset', 'BottomUpMhpDataset',
     'BottomUpAicDataset', 'BottomUpCocoWholeBodyDataset', 'TopDownMpiiDataset',
     'TopDownMpiiTrbDataset', 'OneHand10KDataset', 'PanopticDataset',
     'HandCocoWholeBodyDataset', 'FreiHandDataset', 'InterHand2DDataset',

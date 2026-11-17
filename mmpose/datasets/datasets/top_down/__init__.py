@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from .topdown_aic_dataset import TopDownAicDataset
 from .topdown_coco_dataset import TopDownCocoDataset
+from .topdown_coco_hand_detection_dataset import TopDownCocoHandDetectionDataset
 from .topdown_keypoint_task_dataset import TopDownKeypointTaskDataset
 from .topdown_coco_wholebody_dataset import TopDownCocoWholeBodyDataset
 from .topdown_crowdpose_dataset import TopDownCrowdPoseDataset
@@ -17,6 +18,7 @@ from .topdown_posetrack18_video_dataset import TopDownPoseTrack18VideoDataset
 __all__ = [
     'TopDownAicDataset',
     'TopDownCocoDataset',
+    'TopDownCocoHandDetectionDataset',
     'TopDownKeypointTaskDataset',
     'TopDownCocoWholeBodyDataset',
     'TopDownCrowdPoseDataset',

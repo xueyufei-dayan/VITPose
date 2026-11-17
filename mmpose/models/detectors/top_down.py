@@ -3,6 +3,7 @@ import warnings
 
 import mmcv
 import numpy as np
+import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from mmcv.image import imwrite
@@ -38,6 +39,8 @@ class TopDown(BasePose):
         backbone_trainable_blocks (int | None): Train only this many trailing
             ViT blocks and the final norm. Zero freezes the entire backbone;
             None preserves the backbone's default training behavior.
+        hand_detection_head (dict | None): Optional left/right hand box head
+            sharing backbone features with the body keypoint head.
     """
 
     def __init__(self,
@@ -49,7 +52,8 @@ class TopDown(BasePose):
                  pretrained=None,
                  loss_pose=None,
                  truncation_head=None,
-                 backbone_trainable_blocks=None):
+                 backbone_trainable_blocks=None,
+                 hand_detection_head=None):
         super().__init__()
         self.fp16_enabled = False
 
@@ -74,6 +78,35 @@ class TopDown(BasePose):
                 keypoint_head['loss_keypoint'] = loss_pose
 
             self.keypoint_head = builder.build_head(keypoint_head)
+
+        # Predict left/right hand presence and boxes from shared pose features.
+        if hand_detection_head is not None:
+            in_channels = hand_detection_head['in_channels']
+            feat_channels = hand_detection_head.get('hidden_channels', 256)
+            self.hand_lateral = nn.Conv2d(in_channels, feat_channels, 1)
+            self.hand_p3_smooth = nn.Conv2d(
+                feat_channels, feat_channels, 3, padding=1)
+            self.hand_p2_smooth = nn.Conv2d(
+                feat_channels, feat_channels, 3, padding=1)
+            self.hand_p5_downsample = nn.Conv2d(
+                feat_channels, feat_channels, 3, stride=2, padding=1)
+            self.hand_coord_embed = nn.Sequential(
+                nn.Linear(2, feat_channels), nn.ReLU(inplace=True),
+                nn.Linear(feat_channels, feat_channels))
+            self.hand_scale_embed = nn.Parameter(torch.zeros(4, feat_channels))
+            self.hand_queries = nn.Parameter(torch.randn(2, feat_channels) * 0.02)
+            self.hand_key_proj = nn.Linear(feat_channels, feat_channels)
+            self.hand_value_proj = nn.Linear(feat_channels, feat_channels)
+            self.hand_query_proj = nn.Linear(feat_channels, feat_channels)
+            self.hand_box_mlp = nn.Sequential(
+                nn.LayerNorm(feat_channels), nn.Linear(feat_channels, feat_channels),
+                nn.ReLU(inplace=True), nn.Linear(feat_channels, 5))
+            self.hand_detection_loss_weight = hand_detection_head.get(
+                'loss_weight', 1.0)
+            self.hand_detection_class_weight = hand_detection_head.get(
+                'class_loss_weight', 1.0)
+            self.hand_detection_box_weight = hand_detection_head.get(
+                'box_loss_weight', 1.0)
 
         self.init_weights(pretrained=pretrained)
         self.backbone_trainable_blocks = backbone_trainable_blocks
@@ -113,6 +146,84 @@ class TopDown(BasePose):
             features = features[-1]
         return self.truncation_head(features.mean(dim=(-2, -1)))
 
+    def _hand_predictions(self, features):
+        if isinstance(features, (list, tuple)):
+            features = features[-1]
+        p4 = self.hand_lateral(features)
+        p3 = self.hand_p3_smooth(F.interpolate(
+            p4, scale_factor=2, mode='bilinear', align_corners=False))
+        p2 = self.hand_p2_smooth(F.interpolate(
+            p3, scale_factor=2, mode='bilinear', align_corners=False))
+        p5 = self.hand_p5_downsample(p4)
+        pyramid = [p2, p3, p4, p5]
+
+        memories = []
+        for level, feature in enumerate(pyramid):
+            batch, _, height, width = feature.shape
+            y = torch.linspace(-1, 1, height, device=feature.device,
+                              dtype=feature.dtype)
+            x = torch.linspace(-1, 1, width, device=feature.device,
+                              dtype=feature.dtype)
+            yy = y.view(height, 1).expand(height, width)
+            xx = x.view(1, width).expand(height, width)
+            coordinates = torch.stack((xx, yy), dim=-1).reshape(1, -1, 2)
+            position = self.hand_coord_embed(coordinates)
+            tokens = feature.flatten(2).transpose(1, 2)
+            memories.append(tokens + position +
+                            self.hand_scale_embed[level].view(1, 1, -1))
+
+        memory = torch.cat(memories, dim=1)
+        keys = self.hand_key_proj(memory)
+        values = self.hand_value_proj(memory)
+        queries = self.hand_queries.unsqueeze(0).expand(features.shape[0], -1, -1)
+        queries = self.hand_query_proj(queries)
+        attention = (torch.matmul(queries, keys.transpose(1, 2)) /
+                     (keys.shape[-1] ** 0.5))
+        attended = torch.matmul(attention.softmax(dim=-1), values) + queries
+        prediction = self.hand_box_mlp(attended)
+        return prediction[..., 0], prediction[..., 1:].sigmoid()
+
+    @staticmethod
+    def _cxcywh_to_xyxy(boxes):
+        half_size = boxes[..., 2:] * 0.5
+        return torch.cat((boxes[..., :2] - half_size,
+                          boxes[..., :2] + half_size), dim=-1)
+
+    def _hand_detection_loss(self, logits, boxes, box_target, labels):
+        labels = labels.to(device=logits.device, dtype=logits.dtype)
+        box_target = box_target.to(device=boxes.device, dtype=boxes.dtype)
+        known = labels >= 0
+        positive = labels == 1
+        class_loss = (F.binary_cross_entropy_with_logits(
+            logits[known], labels[known]) if known.any() else logits.sum() * 0)
+
+        if positive.any():
+            pred = self._cxcywh_to_xyxy(boxes[positive])
+            target = self._cxcywh_to_xyxy(box_target[positive])
+            l1_loss = F.l1_loss(boxes[positive], box_target[positive])
+            tl = torch.maximum(pred[:, :2], target[:, :2])
+            br = torch.minimum(pred[:, 2:], target[:, 2:])
+            intersection = (br - tl).clamp(min=0).prod(dim=-1)
+            pred_area = (pred[:, 2:] - pred[:, :2]).clamp(min=0).prod(dim=-1)
+            target_area = (target[:, 2:] - target[:, :2]).clamp(min=0).prod(dim=-1)
+            union = pred_area + target_area - intersection
+            iou = intersection / union.clamp(min=1e-6)
+            enc_tl = torch.minimum(pred[:, :2], target[:, :2])
+            enc_br = torch.maximum(pred[:, 2:], target[:, 2:])
+            enclosing = (enc_br - enc_tl).clamp(min=0).prod(dim=-1)
+            giou_loss = (1 - iou + (enclosing - union) /
+                         enclosing.clamp(min=1e-6)).mean()
+        else:
+            l1_loss = boxes.sum() * 0
+            giou_loss = boxes.sum() * 0
+
+        weight = self.hand_detection_loss_weight
+        return {
+            'hand_class_loss': weight * self.hand_detection_class_weight * class_loss,
+            'hand_box_l1_loss': weight * self.hand_detection_box_weight * l1_loss,
+            'hand_box_giou_loss': weight * self.hand_detection_box_weight * giou_loss,
+        }
+
     @staticmethod
     def _truncation_loss(logits, img_metas):
         labels = logits.new_tensor(np.asarray([
@@ -140,6 +251,21 @@ class TopDown(BasePose):
             self.neck.init_weights()
         if self.with_keypoint:
             self.keypoint_head.init_weights()
+        if hasattr(self, 'hand_lateral'):
+            hand_modules = [self.hand_lateral, self.hand_p3_smooth,
+                            self.hand_p2_smooth, self.hand_p5_downsample,
+                            self.hand_coord_embed, self.hand_key_proj,
+                            self.hand_value_proj, self.hand_query_proj,
+                            self.hand_box_mlp]
+            for module in hand_modules:
+                for layer in module.modules():
+                    if isinstance(layer, nn.Linear):
+                        nn.init.normal_(layer.weight, std=0.01)
+                        nn.init.constant_(layer.bias, 0)
+                    elif isinstance(layer, nn.Conv2d):
+                        nn.init.kaiming_normal_(layer.weight, mode='fan_out')
+                        if layer.bias is not None:
+                            nn.init.constant_(layer.bias, 0)
 
     @auto_fp16(apply_to=('img', ))
     def forward(self,
@@ -199,6 +325,7 @@ class TopDown(BasePose):
         output = self.backbone(img)
         if self.with_neck:
             output = self.neck(output)
+        features = output
         truncation_logits = (self._truncation_logits(output)
                              if hasattr(self, 'truncation_head') else None)
         if self.with_keypoint:
@@ -216,6 +343,17 @@ class TopDown(BasePose):
             keypoint_accuracy = self.keypoint_head.get_accuracy(
                 output, target, target_weight)
             losses.update(keypoint_accuracy)
+
+        hand_box_target = kwargs.get('hand_box_target')
+        hand_label = kwargs.get('hand_label')
+        if (hand_box_target is None) != (hand_label is None):
+            raise ValueError('hand_box_target and hand_label must be '
+                             'provided together')
+        if hasattr(self, 'hand_lateral'):
+            hand_logits, hand_boxes = self._hand_predictions(features)
+            if hand_box_target is not None:
+                losses.update(self._hand_detection_loss(
+                    hand_logits, hand_boxes, hand_box_target, hand_label))
 
         return losses
 
@@ -236,6 +374,8 @@ class TopDown(BasePose):
         if self.with_keypoint:
             output_heatmap = self.keypoint_head.inference_model(
                 features, flip_pairs=None)
+        hand_predictions = (self._hand_predictions(features)
+                            if hasattr(self, 'hand_lateral') else None)
 
         if self.test_cfg.get('flip_test', True):
             img_flipped = img.flip(3)
@@ -254,6 +394,14 @@ class TopDown(BasePose):
                     features_flipped, img_metas[0]['flip_pairs'])
                 output_heatmap = (output_heatmap +
                                   output_flipped_heatmap) * 0.5
+            if hand_predictions is not None:
+                flipped_logits, flipped_boxes = self._hand_predictions(
+                    features_flipped)
+                flipped_boxes = flipped_boxes[:, [1, 0]].clone()
+                flipped_boxes[..., 0] = 1 - flipped_boxes[..., 0]
+                hand_predictions = (
+                    (hand_predictions[0] + flipped_logits[:, [1, 0]]) * 0.5,
+                    (hand_predictions[1] + flipped_boxes) * 0.5)
 
         if self.with_keypoint:
             keypoint_result = self.keypoint_head.decode(
@@ -274,6 +422,23 @@ class TopDown(BasePose):
                 result['truncation_prob'] < 0, -1,
                 (result['truncation_prob'] >= 0.5).astype(np.int64))
 
+        if hand_predictions is not None:
+            hand_logits, hand_boxes = hand_predictions
+            hand_boxes = hand_boxes.detach().cpu().numpy()
+            hand_scores = hand_logits.sigmoid().detach().cpu().numpy()
+            centers = np.asarray([meta['center'] for meta in img_metas],
+                                 dtype=np.float32)[:, None, :]
+            crop_sizes = np.asarray([meta['scale'] for meta in img_metas],
+                                    dtype=np.float32)[:, None, :] * 200.0
+            result['hand_detections'] = {
+                'boxes': np.concatenate((
+                    (hand_boxes[..., :2] - hand_boxes[..., 2:] * 0.5) *
+                    crop_sizes + centers,
+                    (hand_boxes[..., :2] + hand_boxes[..., 2:] * 0.5) *
+                    crop_sizes + centers), axis=-1),
+                'scores': hand_scores,
+                'labels': np.tile(np.array([0, 1]), (len(img_metas), 1))}
+
         return result
 
     def forward_dummy(self, img):
@@ -290,8 +455,11 @@ class TopDown(BasePose):
         output = self.backbone(img)
         if self.with_neck:
             output = self.neck(output)
+        features = output
         if self.with_keypoint:
             output = self.keypoint_head(output)
+        if hasattr(self, 'hand_lateral'):
+            return output, self._hand_predictions(features)
         return output
 
     @deprecated_api_warning({'pose_limb_color': 'pose_link_color'},
