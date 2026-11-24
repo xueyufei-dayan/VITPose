@@ -266,6 +266,9 @@ class TopDownAffine:
             boxes = results['hand_boxes'].copy()
             labels = results['hand_label'].copy()
             transformed = np.zeros((2, 4), dtype=np.float32)
+            transformed_xyxy = np.zeros((2, 4), dtype=np.float32)
+            box_valid = np.zeros(2, dtype=np.bool_)
+            truncation_target = np.zeros(2, dtype=np.float32)
             for i, (x, y, w, h) in enumerate(boxes):
                 if labels[i] != 1:
                     continue
@@ -278,14 +281,34 @@ class TopDownAffine:
                     corners = np.asarray([affine_transform(point, trans)
                                           for point in corners])
                 lo, hi = corners.min(axis=0), corners.max(axis=0)
-                transformed[i] = [lo[0], lo[1], hi[0] - lo[0], hi[1] - lo[1]]
+                crop_max = image_size - 1.0
+                clipped_lo = np.maximum(lo, 0.0)
+                clipped_hi = np.minimum(hi, crop_max)
+                box_valid[i] = bool(np.all(clipped_hi > clipped_lo))
+                if not box_valid[i]:
+                    # A hand with no visible area in this crop is unknown for
+                    # this person crop and receives no hand supervision.
+                    labels[i] = -1
+                    continue
+
+                is_truncated = bool(np.any(lo < 0.0) or np.any(hi > crop_max))
+                truncation_target[i] = float(is_truncated)
+                transformed[i] = [
+                    clipped_lo[0], clipped_lo[1],
+                    clipped_hi[0] - clipped_lo[0],
+                    clipped_hi[1] - clipped_lo[1]]
+                transformed_xyxy[i] = [*clipped_lo, *clipped_hi]
             out_w, out_h = image_size
             transformed[:, [0, 2]] /= out_w
             transformed[:, [1, 3]] /= out_h
             cxcywh = transformed.copy()
             cxcywh[:, 0] += cxcywh[:, 2] / 2
             cxcywh[:, 1] += cxcywh[:, 3] / 2
+            cxcywh[~box_valid] = 0
             results['hand_box_target'] = cxcywh
+            results['hand_box_valid'] = box_valid
+            results['hand_truncation_target'] = truncation_target
+            results['hand_box_crop_xyxy'] = transformed_xyxy
             results['hand_label'] = labels
 
         return results

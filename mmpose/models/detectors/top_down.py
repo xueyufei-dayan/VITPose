@@ -101,12 +101,16 @@ class TopDown(BasePose):
             self.hand_box_mlp = nn.Sequential(
                 nn.LayerNorm(feat_channels), nn.Linear(feat_channels, feat_channels),
                 nn.ReLU(inplace=True), nn.Linear(feat_channels, 5))
+            self.hand_truncation_head = nn.Sequential(
+                nn.LayerNorm(feat_channels), nn.Linear(feat_channels, 1))
             self.hand_detection_loss_weight = hand_detection_head.get(
                 'loss_weight', 1.0)
             self.hand_detection_class_weight = hand_detection_head.get(
                 'class_loss_weight', 1.0)
             self.hand_detection_box_weight = hand_detection_head.get(
                 'box_loss_weight', 1.0)
+            self.hand_detection_truncation_weight = hand_detection_head.get(
+                'truncation_loss_weight', 1.0)
 
         self.init_weights(pretrained=pretrained)
         self.backbone_trainable_blocks = backbone_trainable_blocks
@@ -181,7 +185,9 @@ class TopDown(BasePose):
                      (keys.shape[-1] ** 0.5))
         attended = torch.matmul(attention.softmax(dim=-1), values) + queries
         prediction = self.hand_box_mlp(attended)
-        return prediction[..., 0], prediction[..., 1:].sigmoid()
+        truncation_logits = self.hand_truncation_head(attended).squeeze(-1)
+        return (prediction[..., 0], prediction[..., 1:].sigmoid(),
+                truncation_logits)
 
     @staticmethod
     def _cxcywh_to_xyxy(boxes):
@@ -189,13 +195,36 @@ class TopDown(BasePose):
         return torch.cat((boxes[..., :2] - half_size,
                           boxes[..., :2] + half_size), dim=-1)
 
-    def _hand_detection_loss(self, logits, boxes, box_target, labels):
+    def _hand_detection_loss(self, logits, boxes, box_target, labels,
+                             box_valid=None, truncation_logits=None,
+                             truncation_target=None):
         labels = labels.to(device=logits.device, dtype=logits.dtype)
         box_target = box_target.to(device=boxes.device, dtype=boxes.dtype)
         known = labels >= 0
-        positive = labels == 1
+        positive_labels = labels == 1
+        positive = positive_labels
+        if box_valid is not None:
+            box_valid = box_valid.to(device=boxes.device, dtype=torch.bool)
+            positive = positive & box_valid
         class_loss = (F.binary_cross_entropy_with_logits(
             logits[known], labels[known]) if known.any() else logits.sum() * 0)
+
+        truncation_loss = boxes.sum() * 0
+        if truncation_logits is not None:
+            # Ranks without supervised hands still reduce this head's gradients.
+            truncation_loss = truncation_logits.sum() * 0
+            if truncation_target is None:
+                truncation_target = torch.zeros_like(labels)
+            truncation_target = truncation_target.to(
+                device=truncation_logits.device,
+                dtype=truncation_logits.dtype)
+            truncation_known = positive_labels
+            if box_valid is not None:
+                truncation_known = truncation_known & box_valid
+            if truncation_known.any():
+                truncation_loss = F.binary_cross_entropy_with_logits(
+                    truncation_logits[truncation_known],
+                    truncation_target[truncation_known])
 
         if positive.any():
             pred = self._cxcywh_to_xyxy(boxes[positive])
@@ -218,10 +247,15 @@ class TopDown(BasePose):
             giou_loss = boxes.sum() * 0
 
         weight = self.hand_detection_loss_weight
+        box_supervised_ratio = positive.to(boxes.dtype).mean()
         return {
             'hand_class_loss': weight * self.hand_detection_class_weight * class_loss,
             'hand_box_l1_loss': weight * self.hand_detection_box_weight * l1_loss,
             'hand_box_giou_loss': weight * self.hand_detection_box_weight * giou_loss,
+            'hand_truncation_loss': (weight *
+                                     self.hand_detection_truncation_weight *
+                                     truncation_loss),
+            'hand_box_supervised_ratio': box_supervised_ratio,
         }
 
     @staticmethod
@@ -346,14 +380,22 @@ class TopDown(BasePose):
 
         hand_box_target = kwargs.get('hand_box_target')
         hand_label = kwargs.get('hand_label')
+        hand_box_valid = kwargs.get('hand_box_valid')
+        hand_truncation_target = kwargs.get('hand_truncation_target')
         if (hand_box_target is None) != (hand_label is None):
             raise ValueError('hand_box_target and hand_label must be '
                              'provided together')
+        if hand_box_valid is not None and hand_box_target is None:
+            raise ValueError('hand_box_valid requires hand_box_target and '
+                             'hand_label')
         if hasattr(self, 'hand_lateral'):
-            hand_logits, hand_boxes = self._hand_predictions(features)
+            hand_logits, hand_boxes, hand_truncation_logits = (
+                self._hand_predictions(features))
             if hand_box_target is not None:
                 losses.update(self._hand_detection_loss(
-                    hand_logits, hand_boxes, hand_box_target, hand_label))
+                    hand_logits, hand_boxes, hand_box_target, hand_label,
+                    hand_box_valid, hand_truncation_logits,
+                    hand_truncation_target))
 
         return losses
 
@@ -395,13 +437,15 @@ class TopDown(BasePose):
                 output_heatmap = (output_heatmap +
                                   output_flipped_heatmap) * 0.5
             if hand_predictions is not None:
-                flipped_logits, flipped_boxes = self._hand_predictions(
-                    features_flipped)
+                flipped_logits, flipped_boxes, flipped_truncation_logits = (
+                    self._hand_predictions(features_flipped))
                 flipped_boxes = flipped_boxes[:, [1, 0]].clone()
                 flipped_boxes[..., 0] = 1 - flipped_boxes[..., 0]
                 hand_predictions = (
                     (hand_predictions[0] + flipped_logits[:, [1, 0]]) * 0.5,
-                    (hand_predictions[1] + flipped_boxes) * 0.5)
+                    (hand_predictions[1] + flipped_boxes) * 0.5,
+                    (hand_predictions[2] +
+                     flipped_truncation_logits[:, [1, 0]]) * 0.5)
 
         if self.with_keypoint:
             keypoint_result = self.keypoint_head.decode(
@@ -423,20 +467,32 @@ class TopDown(BasePose):
                 (result['truncation_prob'] >= 0.5).astype(np.int64))
 
         if hand_predictions is not None:
-            hand_logits, hand_boxes = hand_predictions
+            hand_logits, hand_boxes, hand_truncation_logits = hand_predictions
             hand_boxes = hand_boxes.detach().cpu().numpy()
             hand_scores = hand_logits.sigmoid().detach().cpu().numpy()
+            hand_truncation_scores = (
+                hand_truncation_logits.sigmoid().detach().cpu().numpy())
             centers = np.asarray([meta['center'] for meta in img_metas],
                                  dtype=np.float32)[:, None, :]
             crop_sizes = np.asarray([meta['scale'] for meta in img_metas],
                                     dtype=np.float32)[:, None, :] * 200.0
+            # hand_boxes are normalized by image_size in TopDownAffine. With
+            # UDP, the affine transform spans image_size - 1 pixels, so invert
+            # the normalization and map crop-top-left coordinates back around
+            # the crop center (same convention as transform_preds).
+            udp_scale = np.asarray([img_width, img_height],
+                                   dtype=np.float32)
+            crop_scale = crop_sizes / (udp_scale - 1.0)
+            crop_origin = centers - crop_sizes * 0.5
             result['hand_detections'] = {
                 'boxes': np.concatenate((
                     (hand_boxes[..., :2] - hand_boxes[..., 2:] * 0.5) *
-                    crop_sizes + centers,
+                    (crop_scale * udp_scale) + crop_origin,
                     (hand_boxes[..., :2] + hand_boxes[..., 2:] * 0.5) *
-                    crop_sizes + centers), axis=-1),
+                    (crop_scale * udp_scale) + crop_origin), axis=-1),
                 'scores': hand_scores,
+                'truncation_scores': hand_truncation_scores,
+                'truncated': (hand_truncation_scores >= 0.5).astype(np.int64),
                 'labels': np.tile(np.array([0, 1]), (len(img_metas), 1))}
 
         return result

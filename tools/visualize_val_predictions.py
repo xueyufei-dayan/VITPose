@@ -2,9 +2,10 @@
 """Visualize model predictions saved by tools/test.py --out.
 
 Each element of the pickle is one batch dict from forward_test:
-preds (N,17,3), boxes (N,6)=[cx,cy,w,h,bbox_id,score], image_paths (N),
-hand_detections {boxes (N,2,4) xyxy, scores (N,2), labels (N,2)}.
-Draws predicted hand boxes (left green, right orange) and COCO keypoints.
+preds (N,17,3), boxes (N,6)=[center_x,center_y,scale_x,scale_y,area,score], image_paths (N),
+hand_detections {boxes (N,2,4) xyxy, scores (N,2), labels (N,2),
+truncation_scores (N,2)}. Draws hand boxes (left green,
+right orange), truncation status, and COCO keypoints.
 """
 
 import argparse
@@ -58,7 +59,12 @@ def draw_hands(image, hand_det, k, thr):
         color = HAND_COLORS.get(int(hand_det['labels'][k, c]), (255, 255, 0))
         cv2.rectangle(image, (x1, y1), (x2, y2), color, 2)
         tag = 'L' if int(hand_det['labels'][k, c]) == 0 else 'R'
-        cv2.putText(image, f'{tag} {score:.2f}', (x1, max(14, y1 - 4)),
+        truncation_scores = hand_det.get('truncation_scores')
+        truncated = (truncation_scores is not None and
+                     float(truncation_scores[k, c]) >= 0.5)
+        suffix = ' T' if truncated else ''
+        cv2.putText(image, f'{tag}{suffix} {score:.2f}',
+                    (x1, max(14, y1 - 4)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
 
 
@@ -86,6 +92,9 @@ def main():
             print(f'Skip unreadable image: {path}')
             continue
         for preds, boxes, hand_det, k in by_image[path]:
+            person_score = float(boxes[5]) if len(boxes) >= 6 else 1.0
+            if person_score < args.person_score_thr:
+                continue
             draw_person(image, preds, boxes, args.kpt_score_thr,
                         args.person_score_thr)
             draw_hands(image, hand_det, k, args.hand_score_thr)

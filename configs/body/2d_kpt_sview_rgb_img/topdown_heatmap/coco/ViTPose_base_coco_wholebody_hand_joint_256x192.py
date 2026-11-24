@@ -36,7 +36,8 @@ train_pipeline = [
     dict(
         type='Collect',
         keys=['img', 'target', 'target_weight',
-              'hand_box_target', 'hand_label'],
+              'hand_box_target', 'hand_box_valid', 'hand_label',
+              'hand_truncation_target'],
         meta_keys=[
             'image_file', 'joints_3d', 'joints_3d_visible', 'center', 'scale',
             'rotation', 'bbox_score', 'flip_pairs'
@@ -49,7 +50,8 @@ model = dict(
         hidden_channels=256,
         loss_weight=1.0,
         class_loss_weight=1.0,
-        box_loss_weight=1.0))
+        box_loss_weight=1.0,
+        truncation_loss_weight=1.0))
 
 data = dict(
     samples_per_gpu=32,

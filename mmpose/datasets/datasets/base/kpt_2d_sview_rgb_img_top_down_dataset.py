@@ -66,6 +66,11 @@ class Kpt2dSviewRgbImgTopDownDataset(Dataset, metaclass=ABCMeta):
         self.ann_info['use_different_joint_weights'] = data_cfg.get(
             'use_different_joint_weights', False)
 
+        # Keep the standard training-time center jitter by default, while
+        # allowing deterministic diagnostic subsets to disable it.
+        self.center_perturb_prob = data_cfg.get('center_perturb_prob', 0.3)
+        self.center_perturb_factor = data_cfg.get('center_perturb_factor', 0.4)
+
         if dataset_info is None:
             raise ValueError(
                 'Check https://github.com/open-mmlab/mmpose/pull/663 '
@@ -144,8 +149,10 @@ class Kpt2dSviewRgbImgTopDownDataset(Dataset, metaclass=ABCMeta):
             'image_size'][1]
         center = np.array([x + w * 0.5, y + h * 0.5], dtype=np.float32)
 
-        if (not self.test_mode) and np.random.rand() < 0.3:
-            center += 0.4 * (np.random.rand(2) - 0.5) * [w, h]
+        if ((not self.test_mode)
+                and np.random.rand() < self.center_perturb_prob):
+            center += (self.center_perturb_factor
+                       * (np.random.rand(2) - 0.5) * [w, h])
 
         if w > aspect_ratio * h:
             h = w * 1.0 / aspect_ratio
