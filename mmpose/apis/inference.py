@@ -1,12 +1,14 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import os
+import re
 import warnings
 
 import mmcv
 import numpy as np
 import torch
 from mmcv.parallel import collate, scatter
-from mmcv.runner import load_checkpoint
+from mmcv.runner import CheckpointLoader, load_checkpoint
+from mmcv.runner.checkpoint import load_state_dict
 from PIL import Image
 
 from mmpose.core.post_processing import oks_nms
@@ -45,6 +47,24 @@ def init_pose_model(config, checkpoint=None, device='cuda:0'):
     model.to(device)
     model.eval()
     return model
+
+
+def load_pose_checkpoint(model, checkpoint):
+    """Strictly load pose weights, including fused ViTPose+ WholeBody exports."""
+    dataset_info = model.cfg.data.test.dataset_info
+    if (dataset_info['dataset_name'] != 'coco_wholebody'
+            or model.cfg.model.backbone.type != 'ViT'):
+        load_checkpoint(model, str(checkpoint), map_location='cpu', strict=True)
+        return
+
+    payload = CheckpointLoader.load_checkpoint(str(checkpoint), map_location='cpu')
+    state = payload.get('state_dict', payload)
+    # model_split.py fuses the selected expert into fc2 and retains the experts.
+    expert_key = re.compile(
+        r'(?:module\.)?backbone\.blocks\.\d+\.mlp\.experts\.\d+\.(?:weight|bias)')
+    state = {re.sub(r'^module\.', '', key): value for key, value in state.items()
+             if not expert_key.fullmatch(key)}
+    load_state_dict(model, state, strict=True)
 
 
 def _xyxy2xywh(bbox_xyxy):

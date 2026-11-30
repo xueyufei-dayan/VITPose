@@ -281,7 +281,8 @@ class TopDownCocoDataset(Kpt2dSviewRgbImgTopDownDataset):
 
             batch_size = len(image_paths)
             for i in range(batch_size):
-                image_id = self.name2id[image_paths[i][len(self.img_prefix):]]
+                image_name = osp.relpath(image_paths[i], self.img_prefix)
+                image_id = self.name2id[image_name]
                 kpts[image_id].append({
                     'keypoints': preds[i],
                     'center': boxes[i][0:2],

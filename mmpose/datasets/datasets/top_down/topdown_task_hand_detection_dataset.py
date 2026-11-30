@@ -1,0 +1,372 @@
+"""Mixed keypoint_2d and detection_2d task exports for joint training."""
+import json
+import logging
+import math
+from collections import OrderedDict
+from pathlib import Path
+
+import numpy as np
+
+from ...builder import DATASETS
+from ..base import Kpt2dSviewRgbImgTopDownDataset
+
+logger = logging.getLogger('mmpose')
+
+
+@DATASETS.register_module()
+class TopDownTaskHandDetectionDataset(Kpt2dSviewRgbImgTopDownDataset):
+    """Read native keypoint and hand-box task exports for joint training.
+
+    keypoint_2d tasks contribute single-person frames with six arm joints
+    (export category IDs 16..21 map to model joints 5..10) and unknown hand
+    labels (-1), so only the pose and truncation heads receive supervision.
+    detection_2d tasks contribute left/right hand boxes with zero keypoint
+    weights, so only the hand detection head receives supervision. The
+    egobody box (when annotated) provides the person crop; frames without
+    one fall back to a full-frame crop. Use detection_dir=None for
+    keypoint-only data.
+
+    Splits are made at task level: with ``val_ratio=0.2`` every fifth sorted
+    task directory becomes a validation task, keeping same-video frames out
+    of the opposite split. Frames that violate the single-person assumption
+    (duplicated joints or hand boxes) are skipped with a warning.
+    """
+
+    JOINT_NAMES = ('left_shoulder', 'right_shoulder', 'left_elbow',
+                   'right_elbow', 'left_wrist', 'right_wrist')
+    HAND_SLOTS = {'left_hand': 0, 'right_hand': 1}
+
+    def __init__(self, keypoint_dir, detection_dir, data_cfg, pipeline,
+                 dataset_info, test_mode=False, split='train',
+                 val_ratio=0.2, keep_truncated=True,
+                 absent_hand_as_negative=True):
+        if split not in ('train', 'val', 'all'):
+            raise ValueError('split must be train, val or all')
+        if not 0 < val_ratio < 1:
+            raise ValueError('Require 0 < val_ratio < 1')
+        self.split = split
+        self.val_ratio = val_ratio
+        self.keep_truncated = keep_truncated
+        self.absent_hand_as_negative = absent_hand_as_negative
+        super().__init__(ann_file='', img_prefix='', data_cfg=data_cfg,
+                         pipeline=pipeline, dataset_info=dataset_info,
+                         coco_style=False, test_mode=test_mode)
+        if self.ann_info['num_joints'] != 17:
+            raise ValueError('This task mapping requires a 17-joint model')
+        self.db = self._get_db(keypoint_dir, detection_dir)
+        self.num_images = len(self.db)
+
+    def _task_dirs(self, root, task_type):
+        root = Path(root)
+        if not root.is_dir():
+            raise FileNotFoundError(f'Missing task root: {root}')
+        dirs = sorted(p for p in root.iterdir()
+                      if p.is_dir() and (p / 'annotation.json').is_file())
+        if not dirs:
+            raise FileNotFoundError(f'No tasks under: {root}')
+        step = max(1, int(round(1.0 / self.val_ratio)))
+        if self.split == 'all':
+            selected = dirs
+        else:
+            selected = [d for i, d in enumerate(dirs)
+                        if (i + 1) % step == 0] if self.split == 'val' else [
+                            d for i, d in enumerate(dirs)
+                            if (i + 1) % step != 0]
+            if not selected:
+                raise ValueError(
+                    f'No {self.split} tasks under {root}; adjust val_ratio')
+        for directory in selected:
+            with open(directory / 'annotation.json') as stream:
+                task = json.load(stream)
+            if task['task_type'] != task_type:
+                raise ValueError(
+                    f'Expected {task_type} export in {directory}, '
+                    f"found {task['task_type']}")
+            yield directory, task
+
+    def _keypoint_records(self, root, start_id):
+        records = []
+        root = Path(root)
+        for directory, task in self._task_dirs(root, 'keypoint_2d'):
+            images = directory / 'images'
+            indices = set()
+            for frame in sorted(task['frames'],
+                                key=lambda f: f['frame_index']):
+                if not frame['annotated']:
+                    continue
+                index = frame['frame_index']
+                if index in indices:
+                    raise ValueError(f'Duplicate frame_index: {index}')
+                indices.add(index)
+                name = Path(frame['file_name'])
+                if name.is_absolute() or '..' in name.parts:
+                    raise ValueError(f'Unsafe image path: {name}')
+                candidates = [images / name,
+                              images / f'{index:06d}_{name}']
+                image = next((p for p in candidates if p.is_file()), None)
+                if image is None:
+                    raise FileNotFoundError(
+                        f'Image missing for frame {index} in {directory}')
+                width, height = int(frame['width']), int(frame['height'])
+                if width <= 1 or height <= 1:
+                    raise ValueError('Image dimensions must exceed one pixel')
+                joints = np.zeros((17, 3), dtype=np.float32)
+                visible = np.zeros((17, 3), dtype=np.float32)
+                truncation = np.full(17, -1, dtype=np.int64)
+                seen = set()
+                duplicate = False
+                for point in frame['instances']:
+                    category = int(point['category_id'])
+                    if category not in range(16, 22):
+                        raise ValueError(f'Unknown category ID: {category}')
+                    if category in seen:
+                        # A duplicate arm joint means the frame breaks the
+                        # single-person assumption; drop it.
+                        logger.warning(
+                            'Skipping keypoint frame %s of %s: duplicate '
+                            'joint %s', index, directory, category)
+                        duplicate = True
+                        break
+                    seen.add(category)
+                    expected = f'{self.JOINT_NAMES[category - 16]}_{category}'
+                    if point['category'] != expected:
+                        raise ValueError(
+                            f'Unexpected category: {point["category"]}')
+                    attrs = point['attrs']['level_2']
+                    if any(attrs[k] not in (0, 1)
+                           for k in ('truncation', 'occlusion')):
+                        raise ValueError(
+                            'Truncation/occlusion must be 0 or 1')
+                    x, y = float(point['x']), float(point['y'])
+                    finite = math.isfinite(x) and math.isfinite(y)
+                    if not (finite and 0 <= x <= width and 0 <= y <= height):
+                        # Keep the rounding tolerance for untruncated points.
+                        near_edge = -1 <= x <= width + 1 and -1 <= y <= height + 1
+                        if not finite or not (attrs['truncation'] or near_edge):
+                            raise ValueError(
+                                f'Invalid coordinate ({x}, {y}) for joint '
+                                f'{category} in frame {index} of {directory} '
+                                f'(image size {width}x{height})')
+                        logger.warning(
+                            'Clipping out-of-image joint %s in frame %s of '
+                            '%s', category, index, directory)
+                        x = min(max(x, 0.0), width - 1)
+                        y = min(max(y, 0.0), height - 1)
+                    if attrs['truncation'] and not self.keep_truncated:
+                        continue
+                    joint = category - 11
+                    joints[joint, :2] = [
+                        min(x, width - 1), min(y, height - 1)]
+                    visible[joint, :2] = 1
+                    truncation[joint] = attrs['truncation']
+                if duplicate or not visible.any():
+                    continue
+                # Deterministic full-frame crop preserving the input aspect
+                # ratio, matching TopDownKeypointTaskDataset.
+                aspect = (self.ann_info['image_size'][0]
+                          / self.ann_info['image_size'][1])
+                crop_width = max(width, height * aspect)
+                crop_height = max(height, width / aspect)
+                records.append(dict(
+                    image_file=str(image),
+                    center=np.array([width / 2, height / 2],
+                                    dtype=np.float32),
+                    scale=np.array([crop_width, crop_height],
+                                   dtype=np.float32) / 200 * 1.25,
+                    bbox=[0, 0, width, height], rotation=0, bbox_score=1,
+                    joints_3d=joints, joints_3d_visible=visible,
+                    truncation=truncation,
+                    hand_boxes=np.zeros((2, 4), dtype=np.float32),
+                    hand_label=np.full(2, -1, dtype=np.int64),
+                    dataset=self.dataset_name, bbox_id=start_id + len(records)))
+        return records
+
+    def _detection_records(self, root, start_id):
+        records = []
+        for directory, task in self._task_dirs(root, 'detection_2d'):
+            images = directory / 'images'
+            indices = set()
+            for frame in sorted(task['frames'],
+                                key=lambda f: f['frame_index']):
+                if not frame['annotated']:
+                    continue
+                index = frame['frame_index']
+                if index in indices:
+                    raise ValueError(f'Duplicate frame_index: {index}')
+                indices.add(index)
+                name = Path(frame['file_name'])
+                if name.is_absolute() or '..' in name.parts:
+                    raise ValueError(f'Unsafe image path: {name}')
+                candidates = [images / name,
+                              images / f'{index:06d}_{name}']
+                image = next((p for p in candidates if p.is_file()), None)
+                if image is None:
+                    raise FileNotFoundError(
+                        f'Image missing for frame {index} in {directory}')
+                width, height = int(frame['width']), int(frame['height'])
+                hands = {0: None, 1: None}
+                body_box = None
+                for instance in frame['instances']:
+                    category = instance['category']
+                    box = instance.get('bbox')
+                    if box is None or len(box) != 4:
+                        raise ValueError(
+                            f'Missing bbox in frame {index} of {directory}')
+                    x, y, w, h = (float(v) for v in box)
+                    if not (math.isfinite(x) and math.isfinite(y)
+                            and math.isfinite(w) and math.isfinite(h)
+                            and w > 0 and h > 0):
+                        raise ValueError(
+                            f'Invalid bbox in frame {index} of {directory}')
+                    if category == 'egobody':
+                        body_box = (x, y, w, h)
+                    elif category in self.HAND_SLOTS:
+                        slot = self.HAND_SLOTS[category]
+                        if hands[slot] is not None:
+                            raise ValueError(
+                                f'Duplicate {category} in frame {index}')
+                        hands[slot] = (x, y, w, h)
+                    else:
+                        raise ValueError(
+                            f'Unknown category: {category} in {directory}')
+                # Person crop from the egobody box, else the full frame.
+                if body_box is not None:
+                    x, y, w, h = body_box
+                    x1, y1 = max(0.0, x), max(0.0, y)
+                    x2 = min(width - 1.0, x1 + w)
+                    y2 = min(height - 1.0, y1 + h)
+                    if x2 <= x1 or y2 <= y1:
+                        raise ValueError(
+                            f'Empty egobody crop in frame {index}')
+                    center, scale = self._xywh2cs(
+                        x1, y1, x2 - x1, y2 - y1, padding=1.25)
+                    bbox = [x1, y1, x2 - x1, y2 - y1]
+                else:
+                    aspect = (self.ann_info['image_size'][0]
+                              / self.ann_info['image_size'][1])
+                    crop_width = max(width, height * aspect)
+                    crop_height = max(height, width / aspect)
+                    center = np.array([width / 2, height / 2],
+                                      dtype=np.float32)
+                    scale = np.array([crop_width, crop_height],
+                                     dtype=np.float32) / 200 * 1.25
+                    bbox = [0, 0, width, height]
+                hand_boxes = np.zeros((2, 4), dtype=np.float32)
+                labels = np.full(2, -1, dtype=np.int64)
+                for slot, box in hands.items():
+                    if box is None:
+                        # Unannotated side: a confirmed absence only when the
+                        # person was annotated (the annotator marked visible
+                        # hands), otherwise unknown.
+                        if body_box is not None and self.absent_hand_as_negative:
+                            labels[slot] = 0
+                        continue
+                    x, y, w, h = box
+                    labels[slot] = 1
+                    hand_boxes[slot] = [x, y, w, h]
+                joints = np.zeros((17, 3), dtype=np.float32)
+                visible = np.zeros((17, 3), dtype=np.float32)
+                records.append(dict(
+                    image_file=str(image), center=center, scale=scale,
+                    bbox=bbox, rotation=0, bbox_score=1,
+                    joints_3d=joints, joints_3d_visible=visible,
+                    truncation=np.full(17, -1, dtype=np.int64),
+                    hand_boxes=hand_boxes, hand_label=labels,
+                    dataset=self.dataset_name,
+                    bbox_id=start_id + len(records)))
+        return records
+
+    def _get_db(self, keypoint_dir, detection_dir):
+        keypoint_records = self._keypoint_records(keypoint_dir, start_id=0)
+        # MMCV's --cfg-options parser leaves None as a string.
+        if detection_dir is None or detection_dir == 'None':
+            return keypoint_records
+        detection_records = self._detection_records(
+            detection_dir, start_id=len(keypoint_records))
+        return keypoint_records + detection_records
+
+    @staticmethod
+    def _iou_xyxy(pred, gt):
+        lo = np.maximum(pred[:2], gt[:2])
+        hi = np.minimum(pred[2:], gt[2:])
+        inter = np.clip(hi - lo, 0.0, None)
+        area_p = max(0.0, (pred[2] - pred[0]) * (pred[3] - pred[1]))
+        area_g = max(0.0, (gt[2] - gt[0]) * (gt[3] - gt[1]))
+        union = area_p + area_g - inter[0] * inter[1]
+        return float(inter[0] * inter[1] / union) if union > 0 else 0.0
+
+    def evaluate(self, results, res_folder=None, metric='EPE', pck_thr=0.05,
+                 hand_score_thr=0.5, hand_iou_thr=0.5, **kwargs):
+        """Keypoint EPE/PCK plus hand-box existence accuracy and IoU@0.5.
+
+        Duplicate IDs from distributed sampler padding are counted once.
+        Unknown labels never contribute to the metrics.
+        """
+        metrics = [metric] if isinstance(metric, str) else metric
+        supported = ('EPE', 'PCK', 'TruncationAccuracy',
+                     'HandExistAccuracy', 'HandBoxIoU50')
+        for name in metrics:
+            if name not in supported:
+                raise KeyError(f'Unsupported metric: {name}')
+        predictions = {}
+        for batch in results:
+            hand_detections = batch.get('hand_detections')
+            for i, index in enumerate(batch['bbox_ids']):
+                predictions.setdefault(index, (
+                    batch['preds'][i],
+                    batch.get('truncation_prob',
+                              [None] * len(batch['preds']))[i],
+                    None if hand_detections is None else {
+                        key: value[i]
+                        for key, value in hand_detections.items()}))
+        errors, correct, classified = [], [], []
+        exist_total, iou50_total = [], []
+        for record in self.db:
+            if record['bbox_id'] not in predictions:
+                raise ValueError(
+                    f'Missing prediction for frame {record["bbox_id"]}')
+            points, probability, hands = predictions[record['bbox_id']]
+            label = record['hand_label']
+            if hands is not None:
+                scores = np.asarray(hands['scores'], dtype=np.float64)
+                boxes = np.asarray(hands['boxes'], dtype=np.float64)
+                for side in range(2):
+                    if label[side] in (0, 1):
+                        exist_total.append(
+                            (scores[side] >= hand_score_thr) == label[side])
+                    if label[side] == 1:
+                        gt = record['hand_boxes'][side]
+                        gt_xyxy = [gt[0], gt[1], gt[0] + gt[2],
+                                   gt[1] + gt[3]]
+                        iou50_total.append(
+                            self._iou_xyxy(boxes[side], gt_xyxy)
+                            >= hand_iou_thr)
+            mask = record['joints_3d_visible'][:, 0] > 0
+            if mask.any():
+                delta = points[:, :2] - record['joints_3d'][:, :2]
+                errors.extend(np.linalg.norm(delta[mask], axis=1))
+                normalized = delta / np.array(record['bbox'][2:])
+                correct.extend(
+                    np.linalg.norm(normalized[mask], axis=1) <= pck_thr)
+                if 'TruncationAccuracy' in metrics:
+                    if probability is None:
+                        raise ValueError(
+                            'TruncationAccuracy requires truncation_prob')
+                    known = record['truncation'] >= 0
+                    if (probability[known] < 0).any():
+                        raise ValueError(
+                            'Missing truncation predictions for labeled '
+                            'joints')
+                    classified.extend(
+                        (probability[known] >= .5)
+                        == record['truncation'][known])
+        values = dict(
+            EPE=float(np.mean(errors)) if errors else float('nan'),
+            PCK=float(np.mean(correct)) if correct else float('nan'),
+            TruncationAccuracy=(float(np.mean(classified))
+                                if classified else float('nan')),
+            HandExistAccuracy=(float(np.mean(exist_total))
+                               if exist_total else float('nan')),
+            HandBoxIoU50=(float(np.mean(iou50_total))
+                          if iou50_total else float('nan')))
+        return OrderedDict((name, values[name]) for name in metrics)

@@ -10,7 +10,8 @@ from mmpose.datasets import DATASETS
 from tests.utils.data_utils import convert_db_to_output
 
 
-def test_top_down_COCO_dataset():
+@pytest.mark.parametrize('img_prefix', ['tests/data/coco/', 'tests/data/coco'])
+def test_top_down_COCO_dataset(img_prefix):
     dataset = 'TopDownCocoDataset'
     dataset_info = Config.fromfile(
         'configs/_base_/datasets/coco.py').dataset_info
@@ -66,7 +67,7 @@ def test_top_down_COCO_dataset():
     # Test gt bbox
     custom_dataset = dataset_class(
         ann_file='tests/data/coco/test_coco.json',
-        img_prefix='tests/data/coco/',
+        img_prefix=img_prefix,
         data_cfg=data_cfg,
         pipeline=[],
         dataset_info=dataset_info,

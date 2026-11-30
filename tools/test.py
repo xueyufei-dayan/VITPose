@@ -25,7 +25,7 @@ except ImportError:
     from mmpose.core import wrap_fp16_model
 
 
-def parse_args():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description='mmpose test model')
     parser.add_argument('config', help='test config file path')
     parser.add_argument('checkpoint', help='checkpoint file')
@@ -70,7 +70,7 @@ def parse_args():
     parser.add_argument(
         '--local_rank', '--local-rank', dest='local_rank',
         type=int, default=0)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if 'LOCAL_RANK' not in os.environ:
         os.environ['LOCAL_RANK'] = str(args.local_rank)
     return args
@@ -87,8 +87,8 @@ def merge_configs(cfg1, cfg2):
     return cfg1
 
 
-def main():
-    args = parse_args()
+def main(argv=None, report_writer=None):
+    args = parse_args(argv)
 
     cfg = Config.fromfile(args.config)
 
@@ -181,6 +181,9 @@ def main():
         results = dataset.evaluate(outputs, cfg.work_dir, **eval_config)
         for k, v in sorted(results.items()):
             print(f'{k}: {v}')
+        if report_writer is not None:
+            report_writer(cfg.work_dir, args.checkpoint, results, dataset, outputs)
+        return results
 
 
 if __name__ == '__main__':

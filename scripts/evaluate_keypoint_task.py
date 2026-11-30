@@ -1,4 +1,7 @@
-"""Audit native tasks, run pose inference, and evaluate custom pixel matching.
+"""Evaluate COCO or exported tasks and write per-joint metric tables.
+
+Model evaluation uses annotated crops and reports AP, Recall and Accuracy.
+Use --predictions to score cached native predictions with pixel matching.
 
 Predictions JSONL: one row per frame, including empty predictions:
 {"task_id": "...", "frame_index": 0, "points": [
@@ -11,12 +14,16 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import sys
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 NAMES = dict(zip(range(16, 22), ('left_shoulder', 'right_shoulder',
              'left_elbow', 'right_elbow', 'left_wrist', 'right_wrist')))
+ARM_JOINT_LABELS = dict(
+    left_shoulder='左肩', right_shoulder='右肩', left_elbow='左肘', right_elbow='右肘',
+    left_wrist='左腕', right_wrist='右腕')
 TRAIN_SCENE = '020a526eec354a8e821b8bd9763a6909'
 
 
@@ -144,7 +151,8 @@ def evaluate_class(samples, category, score_threshold=.2, distance=50):
 
 def load_tasks(root, missing_policy, verify_images=False):
     frames, audit, seen = [], [], set()
-    for path in sorted(root.glob('*/annotation.json'), reverse=True):
+    paths = [root] if root.is_file() else sorted(root.glob('*/annotation.json'), reverse=True)
+    for path in paths:
         task = json.loads(path.read_text())
         task_id = str(task['task_id'])
         scene = task['name'].rsplit('-camera', 1)[0]
@@ -169,8 +177,8 @@ def load_tasks(root, missing_policy, verify_images=False):
             name = Path(frame['file_name'])
             if name.is_absolute() or '..' in name.parts:
                 raise ValueError(f'Unsafe image path: {name}')
-            candidates = [path.parent / 'images' / name,
-                          path.parent / 'images' / f'{index:06d}_{name}']
+            images = path.parent / 'images'
+            candidates = [images / name, images / f'{index:06d}_{name}']
             image = next((p for p in candidates if p.is_file()), None)
             if image is None:
                 raise FileNotFoundError(str(candidates))
@@ -246,47 +254,6 @@ def read_predictions(path, frames):
                          'explicit empty points rows are required')
 
 
-def infer(frames, config, checkpoint, output, device):
-    # Lazy imports allow offline evaluation without the legacy GPU environment.
-    from mmpose.apis import init_pose_model, inference_top_down_pose_model
-    from mmpose.datasets import DatasetInfo
-    import torch
-    payload = torch.load(str(checkpoint), map_location='cpu', weights_only=False)
-    state = payload.get('state_dict', payload)
-    has_truncation = any('truncation_head.' in key for key in state)
-    model = init_pose_model(str(config), checkpoint=None, device='cpu')
-    if model.cfg.model.backbone.type == 'ViT' and any('.mlp.experts.' in k for k in state):
-        # model_split.py concatenates the selected expert into fc2, retaining
-        # redundant expert tensors. Strict loading verifies the fused shapes.
-        state = {k: v for k, v in state.items() if '.mlp.experts.' not in k}
-        print('Loading exported ViTPose+ fused expert into ViT', flush=True)
-    model.load_state_dict(state, strict=True)
-    del state, payload
-    model.to(device)
-    model.eval()
-    model.cfg.model.test_cfg.flip_test = False
-    model.test_cfg['flip_test'] = False
-    info = DatasetInfo(model.cfg.data.test.dataset_info)
-    with output.open('w') as stream:
-        for number, f in enumerate(frames, 1):
-            poses, _ = inference_top_down_pose_model(
-                model, f['image'], [dict(bbox=np.array(
-                    [0, 0, f['width'], f['height'], 1.], dtype=np.float32))],
-                format='xywh', dataset_info=info, dataset=model.cfg.data.test.type)
-            points = []
-            for pose in poses:
-                for cat in NAMES:
-                    x, y, score = pose['keypoints'][cat - 11]
-                    probability = pose.get('truncation_prob', np.full(17, -1))[cat - 11]
-                    points.append(dict(category_id=cat, x=float(x), y=float(y),
-                                       score=float(score), truncation_prob=(
-                                           float(probability) if has_truncation and probability >= 0 else None)))
-            stream.write(json.dumps(dict(task_id=f['task_id'], frame_index=f['frame_index'],
-                                         points=points)) + '\n')
-            if number == 1 or number % 25 == 0:
-                print(f'Inference {number}/{len(frames)}', flush=True)
-
-
 def write_csv(path, rows):
     if rows:
         with path.open('w', newline='') as stream:
@@ -295,9 +262,9 @@ def write_csv(path, rows):
 
 
 def write_report(output, rows, summary, source):
-    """Render the requested three metrics; preserve detailed machine outputs."""
-    names = {20: '左腕', 21: '右腕', 18: '左肘', 19: '右肘',
-             16: '左肩', 17: '右肩'}
+    """Render the native offline pixel-matching report."""
+    names = {category: ARM_JOINT_LABELS[NAMES[category]]
+             for category in (20, 21, 18, 19, 16, 17)}
     def percentage(value):
         return 'N/A' if value is None else f'{float(value) * 100:.2f}%'
     table, attributes = [], []
@@ -326,8 +293,8 @@ def write_report(output, rows, summary, source):
              '| --- | ---: | ---: |']
     lines.extend('| ' + ' | '.join(row.values()) + ' |' for row in table)
     lines.extend(['', 'AP 为 50 像素阈值下的自定义 CustomAP50；总体 AP 是六类有效 AP 的等权平均，'
-                  '总体召回率由合并计数计算。距离超限只计 FN，缺失标注默认忽略。',
-                  '', '## 截断属性', '', '| 关键点 | 准确率 | 召回率 | AP |',
+                  '总体召回率由合并计数计算。距离超限只计 FN，缺失标注默认忽略。'])
+    lines.extend(['', '## 截断属性', '', '| 关键点 | 准确率 | 召回率 | AP |',
                   '| --- | ---: | ---: | ---: |'])
     lines.extend('| ' + ' | '.join(row.values()) + ' |' for row in attributes)
     samples = sum(int(r['truncation_samples']) for r in rows)
@@ -339,28 +306,60 @@ def write_report(output, rows, summary, source):
     (output / 'report.md').write_text('\n'.join(lines) + '\n')
 
 
-def main():
+def main(argv=None):
+    root = str(Path(__file__).resolve().parents[1])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from tools.analysis.evaluate_metric_analysis import (
+        add_evaluation_arguments, run_evaluation)
+
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--data-root', type=Path, default=Path(
-        '/data_hdd/xueyufei/annotation/2d_keypoints_eval'))
-    parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--missing-policy', choices=('unknown', 'absent'), default='unknown',
-                        help='absent requires confirmation that missing labels mean absent joints')
-    parser.add_argument('--verify-images', action='store_true')
+    add_evaluation_arguments(parser)
+    parser.add_argument('--missing-policy', choices=('unknown', 'absent'), default='unknown')
+    parser.add_argument('--verify-images', action='store_true',
+                        help='decode images during offline annotation audit')
     parser.add_argument('--audit-only', action='store_true')
-    parser.add_argument('--predictions', type=Path)
+    parser.add_argument('--predictions', type=Path, help='cached native predictions JSONL')
     parser.add_argument('--config', type=Path)
     parser.add_argument('--checkpoint', type=Path)
-    parser.add_argument('--device', default='cuda:0')
-    parser.add_argument('--score-threshold', type=float, default=.2)
-    args = parser.parse_args()
-    if not np.isfinite(args.score_threshold):
-        parser.error('score-threshold must be finite')
-    if args.output.exists() and any(args.output.iterdir()):
+    parser.add_argument('--score-threshold', type=float, default=.2,
+                        help='working point for offline pixel matching')
+    args = parser.parse_args(argv)
+    if args.output_dir is None:
+        parser.error('specify --output or --output-dir')
+    if args.output_dir.exists() and any(args.output_dir.iterdir()):
         parser.error('Use an empty output directory')
-    if not args.audit_only and not args.predictions and not (args.config and args.checkpoint):
-        parser.error('Provide --predictions or both --config and --checkpoint')
-    frames, audit = load_tasks(args.data_root, args.missing_policy, args.verify_images)
+    if args.audit_only or args.predictions:
+        if args.ann_file or args.img_root:
+            parser.error('Offline native evaluation uses --data-root')
+        if not np.isfinite(args.score_threshold):
+            parser.error('score-threshold must be finite')
+        args.output = args.output_dir
+        root = args.data_root or Path('/data_hdd/xueyufei/annotation/2d_keypoints_eval')
+        evaluate_native(args, root)
+        return
+
+    if not (args.config and args.checkpoint):
+        parser.error('Provide --config and --checkpoint')
+    if args.ann_file is None and args.data_root is None:
+        from mmcv import Config
+
+        test_config = Config.fromfile(str(args.config)).data.test
+        if test_config.get('keypoint_dir'):
+            args.data_root = Path(test_config.keypoint_dir)
+        elif test_config.type == 'TopDownKeypointTaskDataset':
+            args.data_root = Path(test_config.ann_file).parent
+        elif test_config.get('ann_file') and test_config.get('img_prefix'):
+            args.ann_file = Path(test_config.ann_file)
+            args.img_root = Path(test_config.img_prefix)
+        else:
+            parser.error('specify --ann-file and --img-root or --data-root')
+    args.checkpoints = [args.checkpoint]
+    run_evaluation(args, parser)
+
+
+def evaluate_native(args, data_root):
+    frames, audit = load_tasks(data_root, args.missing_policy, args.verify_images)
     args.output.mkdir(parents=True, exist_ok=True)
     def save(name, value):
         (args.output / name).write_text(json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False))
@@ -382,9 +381,7 @@ def main():
     if args.audit_only:
         print(f'Audited {len(frames)} frames; outputs: {args.output}')
         return
-    prediction_path = args.predictions or args.output / 'predictions.jsonl'
-    if args.predictions is None:
-        infer(frames, args.config, args.checkpoint, prediction_path, args.device)
+    prediction_path = args.predictions
     read_predictions(prediction_path, frames)
     run['predictions_sha256'] = digest(prediction_path)
     save('run_config.json', run)
@@ -415,7 +412,7 @@ def main():
                    ignored_frame_categories=sum(6-len(f['eligible']) for f in frames))
     save('summary.json', summary)
     write_csv(args.output / 'summary.csv', [summary])
-    write_report(args.output, rows, summary, str(args.checkpoint or args.predictions))
+    write_report(args.output, rows, summary, str(args.predictions))
     print(json.dumps(summary, indent=2))
 
 

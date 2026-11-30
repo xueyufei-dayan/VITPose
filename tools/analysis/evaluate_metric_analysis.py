@@ -23,6 +23,8 @@ TRUNCATION_THRESHOLD = 0.5
 PCK_THRESHOLDS = np.linspace(0, 0.5, 51)
 HAND_SIDES = ('lefthand', 'righthand')
 EXPORT_KINDS = ('detection_2d', 'keypoint_2d')
+COCO_BODY_JOINTS = 17
+COCO_WHOLEBODY_JOINTS = 133
 # Indices in the COCO 17-keypoint annotation order.
 REPORTED_JOINTS = {
     5: 'left_shoulder',
@@ -53,6 +55,21 @@ def load_samples(annotation_file, max_images):
     return images[:max_images]
 
 
+def export_tasks(root):
+    annotation = root / 'annotation.json'
+    return [annotation] if annotation.is_file() else sorted(root.glob('*/annotation.json'))
+
+
+def export_kind(root):
+    paths = export_tasks(root)
+    if not paths:
+        return None
+    kind = json.loads(paths[0].read_text())['task_type']
+    if kind not in EXPORT_KINDS:
+        raise ValueError(f'Unsupported annotation task type {kind!r} in {paths[0]}')
+    return kind
+
+
 def load_export_samples(root, kinds, max_images=None):
     """Convert annotation exports to the same person records as COCO."""
     root = root.resolve()
@@ -60,19 +77,21 @@ def load_export_samples(root, kinds, max_images=None):
     counts = Counter()
     excluded = []
     for kind in kinds:
-        task_root = root if root.name == kind else root / kind
-        tasks = sorted(task_root.glob('*/annotation.json'))
-        if (task_root / 'annotation.json').is_file():
-            tasks = [task_root / 'annotation.json']
+        task_root = root / kind if (root / kind).is_dir() else root
+        tasks = export_tasks(task_root)
         if not tasks:
             raise FileNotFoundError(f'No extracted annotation.json files under {task_root}')
         counts[kind + '_tasks'] = len(tasks)
         for annotation in tasks:
             task = json.loads(annotation.read_text())
+            if task['task_type'] != kind:
+                raise ValueError(f'Expected {kind} annotations in {annotation}')
             for frame in task['frames']:
                 index = frame['frame_index']
                 counts[kind + '_frames'] += 1
                 name = frame['file_name']
+                if Path(name).is_absolute() or '..' in Path(name).parts:
+                    raise ValueError(f'Invalid image path in {annotation}: {name}')
                 path = annotation.parent / 'images' / name
                 if not path.is_file():
                     path = path.with_name(f'{index:06d}_{name}')
@@ -163,8 +182,8 @@ def evaluate(args, checkpoint, samples):
     import cv2
     import mmcv
     import torch
-    from mmcv.runner import load_checkpoint
     from mmpose.apis import inference_top_down_pose_model, init_pose_model
+    from mmpose.apis.inference import load_pose_checkpoint
     from mmpose.datasets import DatasetInfo
 
     cv2.setNumThreads(1)
@@ -175,11 +194,13 @@ def evaluate(args, checkpoint, samples):
     model = init_pose_model(str(args.config), device=args.device)
     if has_hand_labels and not hasattr(model, 'hand_box_mlp'):
         raise ValueError('The model config must enable the hand detection head.')
-    load_checkpoint(model, str(checkpoint), map_location='cpu', strict=True)
     info = DatasetInfo(model.cfg.data.test.dataset_info)
-    if len(info.sigmas) != 17:
-        raise ValueError('Expected a 17-joint COCO body model.')
-    variances = (2 * info.sigmas)**2
+    is_wholebody = (info.dataset_name == 'coco_wholebody'
+                    and len(info.sigmas) == COCO_WHOLEBODY_JOINTS)
+    if not is_wholebody and len(info.sigmas) != COCO_BODY_JOINTS:
+        raise ValueError('Expected COCO body or COCO WholeBody keypoint order.')
+    load_pose_checkpoint(model, checkpoint)
+    variances = (2 * info.sigmas[:COCO_BODY_JOINTS])**2
     hand_scores, hand_overlaps, hand_labels = [], [], []
     pose_scores, pose_overlaps, keypoint_errors = [], [], []
     hands_by_side = defaultdict(list)
@@ -235,11 +256,14 @@ def evaluate(args, checkpoint, samples):
 
                 if not ann.get('num_keypoints', 0):
                     continue
-                target = np.asarray(ann['keypoints']).reshape(17, 3)
+                target = np.asarray(ann['keypoints']).reshape(COCO_BODY_JOINTS, 3)
                 visible = target[:, 2] > 0
                 if not visible.any():
                     continue
                 prediction = pose['keypoints']
+                if len(prediction) != len(info.sigmas):
+                    raise ValueError(f'Unexpected number of keypoints predicted for {path}')
+                prediction = prediction[:COCO_BODY_JOINTS]
                 distances_sq = np.square(prediction[:, :2] - target[:, :2]).sum(axis=1)
                 area = ann.get('area', ann['bbox'][2] * ann['bbox'][3])
                 oks = np.exp(-distances_sq / (2 * variances * max(area, 1e-6)))
@@ -399,7 +423,7 @@ def plot_results(args, results, summaries, epochs):
     plt.close(figure)
 
 
-def save_table_image(rows, path, *, truncation_rows=()):
+def table_content(rows, truncation_rows):
     show_checkpoint = len({row['checkpoint'] for row in rows}) > 1
     columns = ['Type', 'AP', 'Recall', 'Accuracy']
     keys = ('ap_percent', 'recall_percent', 'accuracy_percent')
@@ -425,7 +449,27 @@ def save_table_image(rows, path, *, truncation_rows=()):
     title = 'Hand box and body keypoint evaluation'
     if not show_checkpoint:
         title += f'  |  {Path(rows[0]["checkpoint"]).name}'
-    width = 12 if show_checkpoint else 10
+    note = 'Localization accuracy is hand slot accuracy for boxes and PCK@0.20 for joints.'
+    if truncation_rows:
+        note += ' Truncation classification threshold = 0.50.'
+    return title, columns, cells, note
+
+
+def save_table_report(rows, path, *, truncation_rows=()):
+    title, columns, cells, note = table_content(rows, truncation_rows)
+    lines = [f'# {title}', '',
+             '| ' + ' | '.join(columns) + ' |',
+             '| ' + ' | '.join(['---'] * len(columns)) + ' |']
+    lines.extend('| ' + ' | '.join(cell) + ' |' for cell in cells)
+    lines.extend(['', note, '',
+                  'Body keypoint AP and Recall use OKS@0.70. '
+                  'Hand box AP and Recall use IoU@0.50.', ''])
+    path.write_text('\n'.join(lines), encoding='utf-8')
+
+
+def save_table_image(rows, path, *, truncation_rows=()):
+    title, columns, cells, note = table_content(rows, truncation_rows)
+    width = 12 if 'Checkpoint' in columns else 10
     height = 1.75 + 0.36 * len(cells)
     figure, axis = plt.subplots(figsize=(width, height), constrained_layout=True)
     axis.set_axis_off()
@@ -442,34 +486,30 @@ def save_table_image(rows, path, *, truncation_rows=()):
             cell.set_text_props(color='white', weight='bold')
         else:
             cell.set_facecolor('#edf3f7' if row_index % 2 else '#f8fafc')
-    note = 'Localization accuracy is hand slot accuracy for boxes and PCK@0.20 for joints.'
-    if truncation_rows:
-        note += ' Truncation classification threshold = 0.50.'
     axis.text(0, 0.03, note, transform=axis.transAxes, fontsize=9, color='#34495e')
     path.parent.mkdir(parents=True, exist_ok=True)
     figure.savefig(path, dpi=180, format='png')
     plt.close(figure)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('config', type=Path)
-    parser.add_argument('checkpoints', type=Path, nargs='+',
-                        help='one checkpoint or a series in training order')
-    source = parser.add_mutually_exclusive_group(required=True)
+def add_evaluation_arguments(parser, *, require_source=False):
+    source = parser.add_mutually_exclusive_group(required=require_source)
     source.add_argument('--ann-file', type=Path, help='COCO or COCO-WholeBody JSON')
     source.add_argument('--data-root', type=Path, help='root of extracted 2D annotation exports')
     parser.add_argument('--img-root', type=Path, help='image directory for --ann-file')
     parser.add_argument('--data-type', choices=('auto', *EXPORT_KINDS), default='auto',
                         help='export subset for --data-root (default: all available types)')
-    parser.add_argument('--output-dir', type=Path, help='save metrics.png, metrics.csv and evaluation.json')
+    parser.add_argument('--output-dir', '--output', '--work-dir', type=Path,
+                        help='save report.md, metrics.png, metrics.csv and evaluation.json')
     parser.add_argument('--out', type=Path, help='output curve image')
     parser.add_argument('--table', type=Path, help='output per-side and per-joint PNG table')
     parser.add_argument('--device', default='cuda:0')
     parser.add_argument('--hand-score-thr', type=float, default=0.5,
                         help='confidence threshold for hand accuracy only')
     parser.add_argument('--max-images', type=int, help='limit images per selected export type or COCO input')
-    args = parser.parse_args()
+
+
+def run_evaluation(args, parser):
     if args.out is None and args.table is None and args.output_dir is None:
         parser.error('specify --out, --table, or --output-dir')
     if bool(args.ann_file) != bool(args.img_root):
@@ -487,9 +527,16 @@ def main():
     if args.ann_file:
         samples = load_samples(args.ann_file, args.max_images)
     else:
-        kinds = ([kind for kind in EXPORT_KINDS
-                  if (args.data_root / kind).is_dir() or args.data_root.name == kind]
-                 if args.data_type == 'auto' else [args.data_type])
+        if args.data_root is None:
+            parser.error('specify --ann-file or --data-root')
+        if args.data_type == 'auto':
+            kinds = [kind for kind in EXPORT_KINDS
+                     if (args.data_root / kind).is_dir()]
+            if not kinds:
+                kind = export_kind(args.data_root)
+                kinds = [kind] if kind else []
+        else:
+            kinds = [args.data_type]
         if not kinds:
             parser.error('--data-root must contain detection_2d or keypoint_2d exports')
         samples, counts, excluded = load_export_samples(args.data_root, kinds, args.max_images)
@@ -521,6 +568,8 @@ def main():
     if not table:
         raise ValueError('No hand or keypoint labels were available for scoring.')
     if args.output_dir:
+        save_table_report(table, args.output_dir / 'report.md',
+                          truncation_rows=truncation_table)
         with (args.output_dir / 'metrics.csv').open('w', newline='', encoding='utf-8') as stream:
             writer = csv.DictWriter(stream, fieldnames=table[0])
             writer.writeheader()
@@ -553,6 +602,15 @@ def main():
     if args.table:
         save_table_image(table, args.table, truncation_rows=truncation_table)
         print(f'Saved {args.table}')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('config', type=Path)
+    parser.add_argument('checkpoints', type=Path, nargs='+',
+                        help='one checkpoint or a series in training order')
+    add_evaluation_arguments(parser, require_source=True)
+    run_evaluation(parser.parse_args(), parser)
 
 
 if __name__ == '__main__':

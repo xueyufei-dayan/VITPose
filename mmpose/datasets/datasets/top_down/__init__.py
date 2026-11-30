@@ -3,6 +3,7 @@ from .topdown_aic_dataset import TopDownAicDataset
 from .topdown_coco_dataset import TopDownCocoDataset
 from .topdown_coco_hand_detection_dataset import TopDownCocoHandDetectionDataset
 from .topdown_keypoint_task_dataset import TopDownKeypointTaskDataset
+from .topdown_task_hand_detection_dataset import TopDownTaskHandDetectionDataset
 from .topdown_coco_wholebody_dataset import TopDownCocoWholeBodyDataset
 from .topdown_crowdpose_dataset import TopDownCrowdPoseDataset
 from .topdown_h36m_dataset import TopDownH36MDataset
@@ -20,6 +21,7 @@ __all__ = [
     'TopDownCocoDataset',
     'TopDownCocoHandDetectionDataset',
     'TopDownKeypointTaskDataset',
+    'TopDownTaskHandDetectionDataset',
     'TopDownCocoWholeBodyDataset',
     'TopDownCrowdPoseDataset',
     'TopDownMpiiDataset',
