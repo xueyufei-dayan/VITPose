@@ -5,6 +5,9 @@ from numpy.testing import assert_array_almost_equal
 from mmpose.core import (affine_transform, flip_back, fliplr_joints,
                          fliplr_regression, get_affine_transform, rotate_point,
                          transform_preds)
+from mmpose.core.post_processing.post_transforms import (clip_near_boundary,
+                                                         filter_truncated_shoulders,
+                                                         keypoints_in_frame)
 
 
 def test_affine_transform():
@@ -13,6 +16,46 @@ def test_affine_transform():
     result = affine_transform(pt, trans)
     assert_array_almost_equal(result, np.array([1, 1]), decimal=4)
     assert isinstance(result, np.ndarray)
+
+
+def test_clip_near_boundary_requires_each_overflow_to_be_within_tolerance():
+    points = np.array([
+        [19.75, -10.0, .6],
+        [30.0, 40.0, .9],
+        [20.0, 29.8, .3],
+        [-10.1, 32.0, .8],
+        [5.0, 29.9, .7],
+        [20.5, np.nan, .5],
+    ])
+    clipped_points, clipped = clip_near_boundary(points, 20, 30, 10)
+
+    np.testing.assert_array_equal(clipped, [True, True, True, False, False, False])
+    np.testing.assert_allclose(clipped_points[:3, :2], [[19.75, 0], [19, 29], [19, 29.8]])
+    np.testing.assert_array_equal(clipped_points[:, 2], points[:, 2])
+    np.testing.assert_array_equal(clipped_points[3:], points[3:])
+    assert points[0, 1] == -10
+
+
+def test_truncated_shoulders_require_same_side_elbow_or_higher_score():
+    points = np.zeros((17, 3))
+    points[5:9] = [[803, 1298, .617], [1400, 1290, .60],
+                   [461, 1333, .503], [1008, 803, .50]]
+    truncated = np.zeros(17, dtype=bool)
+    truncated[5:7] = True
+    eligible = keypoints_in_frame(points, 1600, 1300)
+
+    allowed = filter_truncated_shoulders(points, truncated, eligible, .50, .70)
+    np.testing.assert_array_equal(allowed[5:9], [False, True, False, True])
+    np.testing.assert_array_equal(allowed[7:], eligible[7:])
+
+    points[5, 2] = .70
+    points[8, 2] = .49
+    allowed = filter_truncated_shoulders(points, truncated, eligible, .50, .70)
+    np.testing.assert_array_equal(allowed[5:7], [True, False])
+
+    truncated[6] = False
+    allowed = filter_truncated_shoulders(points, truncated, eligible, .50, .70)
+    np.testing.assert_array_equal(allowed[5:7], [True, True])
 
 
 def test_rotate_point():

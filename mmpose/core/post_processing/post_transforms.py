@@ -10,6 +10,45 @@ import numpy as np
 import torch
 
 
+def keypoints_in_frame(prediction, width, height):
+    """Return the mask of finite keypoints within the original image."""
+    x, y, score = prediction.T
+    return ((x >= 0) & (x < width) & (y >= 0) & (y < height)
+            & np.isfinite(score))
+
+
+def filter_truncated_shoulders(prediction, truncated, eligible,
+                               elbow_score_thr, shoulder_score_thr):
+    """Keep a truncated COCO shoulder if its elbow or its own score supports it."""
+    shoulders = [5, 6]
+    elbows = [7, 8]
+    elbow_valid = eligible[elbows] & (prediction[elbows, 2] >= elbow_score_thr)
+    supported = elbow_valid | (prediction[shoulders, 2] >= shoulder_score_thr)
+    allowed = eligible.copy()
+    allowed[shoulders] &= ~truncated[shoulders] | supported
+    return allowed
+
+
+def clip_near_boundary(prediction, width, height, tolerance):
+    """Return keypoints clipped to the nearest image edge and a clipped mask.
+
+    Predictions contain original-image x, y and score. A point is clipped
+    only if every out-of-frame coordinate is within tolerance of the image.
+    In-frame coordinates and scores are preserved.
+    """
+    bounds = np.array([width, height])
+    coords = prediction[:, :2]
+    outside_axes = (coords < 0) | (coords >= bounds)
+    overflow = np.maximum(-coords, coords - bounds)
+    clipped = (outside_axes.any(axis=1) & (overflow <= tolerance).all(axis=1)
+               & np.isfinite(prediction).all(axis=1))
+    result = prediction.copy()
+    result_coords = result[:, :2]
+    axes_to_clip = outside_axes & clipped[:, None]
+    result_coords[axes_to_clip] = np.clip(coords, 0, bounds - 1)[axes_to_clip]
+    return result, clipped
+
+
 def fliplr_joints(joints_3d, joints_3d_visible, img_width, flip_pairs):
     """Flip human joints horizontally.
 

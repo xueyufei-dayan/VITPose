@@ -18,8 +18,9 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
 HAND_IOU_THRESHOLDS = np.array([0.5])
-POSE_OKS_THRESHOLDS = np.array([0.7])
+JOINT_OKS_THRESHOLD = 0.7
 TRUNCATION_THRESHOLD = 0.5
+JOINT_SCORE_THRESHOLD = 0.5
 PCK_THRESHOLDS = np.linspace(0, 0.5, 51)
 HAND_SIDES = ('lefthand', 'righthand')
 EXPORT_KINDS = ('detection_2d', 'keypoint_2d')
@@ -100,7 +101,7 @@ def load_export_samples(root, kinds, max_images=None):
                 w, h = frame['width'], frame['height']
                 ids = [int(item['category_id']) for item in frame['instances']]
                 reason = None
-                if not frame['annotated'] or not ids:
+                if not frame['annotated'] or (not ids and kind != 'keypoint_2d'):
                     reason = 'no annotation'
                 elif len(set(ids)) != len(ids):
                     reason = 'duplicate categories, no person grouping'
@@ -132,7 +133,8 @@ def load_export_samples(root, kinds, max_images=None):
                     for category, point in items.items():
                         points[category - 11] = [min(point['x'], w - 1), min(point['y'], h - 1), 2]
                     person = dict(bbox=[0, 0, w, h], area=w * h,
-                                  num_keypoints=len(ids), keypoints=sum(points, []))
+                                  num_keypoints=len(ids), keypoints=sum(points, []),
+                                  missing_joints_are_absent=True)
                 names = ({1: 'lefthand_box', 2: 'righthand_box'}
                          if kind == 'detection_2d' else
                          {joint + 11: name for joint, name in REPORTED_JOINTS.items()})
@@ -165,6 +167,8 @@ def ranked_metrics(scores, qualities, positives, thresholds):
     """COCO-style 101-point interpolation for one prediction per known slot."""
     if not positives:
         raise ValueError('The selected images contain no positives for this task.')
+    if not len(scores):
+        return np.zeros_like(thresholds, dtype=float), np.zeros_like(thresholds, dtype=float)
     order = np.argsort(-np.asarray(scores), kind='stable')
     matches = np.asarray(qualities)[order, None] >= thresholds
     true_positives = matches.cumsum(axis=0)
@@ -184,13 +188,21 @@ def evaluate(args, checkpoint, samples):
     import torch
     from mmpose.apis import inference_top_down_pose_model, init_pose_model
     from mmpose.apis.inference import load_pose_checkpoint
+    from mmpose.core.post_processing.post_transforms import (clip_near_boundary,
+                                                             filter_truncated_shoulders,
+                                                             keypoints_in_frame)
     from mmpose.datasets import DatasetInfo
 
     cv2.setNumThreads(1)
     torch.set_num_threads(1)
+    joint_oks_thresholds = np.array([args.joint_oks_thr])
+    clip_px = args.joint_outside_clip_px
+    shoulder_score_thr = args.truncated_shoulder_score_thr
     has_hand_labels = any(f'{side}_valid' in person
                           for _, people in samples for person in people
                           for side in HAND_SIDES)
+    has_keypoint_exports = any(person.get('missing_joints_are_absent', False)
+                               for _, people in samples for person in people)
     model = init_pose_model(str(args.config), device=args.device)
     if has_hand_labels and not hasattr(model, 'hand_box_mlp'):
         raise ValueError('The model config must enable the hand detection head.')
@@ -206,6 +218,8 @@ def evaluate(args, checkpoint, samples):
     hands_by_side = defaultdict(list)
     joints_by_name = {}
     truncation = defaultdict(list)
+    clipped_by_joint = Counter()
+    truncation_working_point = defaultdict(Counter)
     raw = {}
 
     def capture_outputs(_module, _inputs, result):
@@ -254,34 +268,70 @@ def evaluate(args, checkpoint, samples):
                         truncation[name].append(
                             (label, overlap >= HAND_IOU_THRESHOLDS[0], probability))
 
-                if not ann.get('num_keypoints', 0):
+                missing_is_absent = ann.get('missing_joints_are_absent', False)
+                if not ann.get('num_keypoints', 0) and not missing_is_absent:
                     continue
                 target = np.asarray(ann['keypoints']).reshape(COCO_BODY_JOINTS, 3)
                 visible = target[:, 2] > 0
-                if not visible.any():
+                if not visible.any() and not missing_is_absent:
                     continue
                 prediction = pose['keypoints']
                 if len(prediction) != len(info.sigmas):
                     raise ValueError(f'Unexpected number of keypoints predicted for {path}')
                 prediction = prediction[:COCO_BODY_JOINTS]
+                clipped = None
+                if missing_is_absent and clip_px:
+                    prediction, clipped = clip_near_boundary(prediction, width, height, clip_px)
                 distances_sq = np.square(prediction[:, :2] - target[:, :2]).sum(axis=1)
                 area = ann.get('area', ann['bbox'][2] * ann['bbox'][3])
                 oks = np.exp(-distances_sq / (2 * variances * max(area, 1e-6)))
-                pose_scores.append(float(prediction[:, 2].mean()))
-                pose_overlaps.append(float(oks[visible].mean()))
                 errors = np.sqrt(distances_sq) / max(ann['bbox'][2:])
-                keypoint_errors.extend(errors[visible])
+                if visible.any():
+                    keypoint_errors.extend(errors[visible])
+                    if not has_keypoint_exports:
+                        pose_scores.append(float(prediction[:, 2].mean()))
+                        pose_overlaps.append(float(oks[visible].mean()))
+                if missing_is_absent:
+                    eligible = keypoints_in_frame(prediction, width, height)
+                    if shoulder_score_thr:
+                        truncated = np.zeros(len(prediction), dtype=bool)
+                        if joint_truncation is not None:
+                            truncated = joint_truncation[index, :len(prediction)] >= TRUNCATION_THRESHOLD
+                        if clipped is not None:
+                            truncated |= clipped
+                        eligible = filter_truncated_shoulders(
+                            prediction, truncated, eligible, args.joint_score_thr,
+                            shoulder_score_thr)
+                else:
+                    eligible = np.ones(COCO_BODY_JOINTS, dtype=bool)
                 for joint, name in REPORTED_JOINTS.items():
                     samples_for_joint = joints_by_name.setdefault(name, [])
+                    is_clipped = clipped is not None and clipped[joint]
+                    clipped_by_joint[name] += int(is_clipped)
+                    if visible[joint] or missing_is_absent:
+                        samples_for_joint.append((
+                            prediction[joint, 2], oks[joint] if visible[joint] else -1.,
+                            errors[joint], visible[joint], eligible[joint]))
                     if visible[joint]:
-                        samples_for_joint.append(
-                            (prediction[joint, 2], oks[joint], errors[joint]))
                         label = truncation_labels.get(name)
                         if label in (0, 1):
                             probability = (joint_truncation[index, joint]
                                            if joint_truncation is not None else None)
-                            truncation[name].append(
-                                (label, oks[joint] >= POSE_OKS_THRESHOLDS[0], probability))
+                            if is_clipped:
+                                probability = 1.
+                            localized = oks[joint] >= args.joint_oks_thr
+                            if missing_is_absent and (clip_px or shoulder_score_thr):
+                                localized = localized and eligible[joint]
+                            truncation[name].append((label, localized, probability))
+                            if clipped is not None:
+                                counts = truncation_working_point[name]
+                                counts['working_point_truncated_gt'] += int(label == 1)
+                                if (localized and prediction[joint, 2] >= args.joint_score_thr
+                                        and probability is not None
+                                        and probability >= TRUNCATION_THRESHOLD):
+                                    key = ('working_point_truncated_tp' if label == 1
+                                           else 'working_point_nontruncated_flagged')
+                                    counts[key] += 1
 
             if image_index % 250 == 0:
                 print(f'{image_index}/{len(samples)} images', flush=True)
@@ -298,16 +348,39 @@ def evaluate(args, checkpoint, samples):
                 hand_scores, hand_overlaps, sum(hand_labels), HAND_IOU_THRESHOLDS)
     if pose_scores:
         curves['pose_ap'], curves['pose_recall'] = ranked_metrics(
-            pose_scores, pose_overlaps, len(pose_scores), POSE_OKS_THRESHOLDS)
+            pose_scores, pose_overlaps, len(pose_scores), joint_oks_thresholds)
+    if keypoint_errors:
         curves['pck'] = (np.asarray(keypoint_errors)[:, None] <= PCK_THRESHOLDS).mean(axis=0)
-    rows = breakdown(hands_by_side, joints_by_name, args.hand_score_thr)
+    rows = breakdown(hands_by_side, joints_by_name, args.hand_score_thr,
+                     args.joint_score_thr, args.joint_oks_thr)
+    if has_keypoint_exports:
+        joint_rows = [row for row in rows if row['type'] in REPORTED_JOINTS.values()
+                      and row['positives']]
+        if joint_rows:
+            curves['joint_ap'] = np.array([np.mean(
+                [row['ap_percent'] for row in joint_rows]) / 100])
+            curves['joint_recall'] = np.array([np.mean(
+                [row['recall_percent'] for row in joint_rows]) / 100])
+        if clip_px:
+            for row in rows:
+                if row['type'] in REPORTED_JOINTS.values():
+                    row['clipped_predictions'] = clipped_by_joint[row['type']]
     attributes = [truncation_row(row['type'], truncation[row['type']])
                   for row in rows] if truncation else []
+    if clip_px:
+        for attr in attributes:
+            if attr['type'] in REPORTED_JOINTS.values():
+                counts = truncation_working_point[attr['type']]
+                attr.update({key: counts[key] for key in ('working_point_truncated_gt',
+                            'working_point_truncated_tp', 'working_point_nontruncated_flagged')})
     return curves, rows, attributes
 
 
-def breakdown(hands_by_side, joints_by_name, hand_score_thr):
+def breakdown(hands_by_side, joints_by_name, hand_score_thr,
+              joint_score_thr=JOINT_SCORE_THRESHOLD,
+              joint_oks_thr=JOINT_OKS_THRESHOLD):
     rows = []
+    joint_oks_thresholds = np.array([joint_oks_thr])
     for side in HAND_SIDES if hands_by_side else ():
         samples = np.asarray(hands_by_side[side]).reshape(-1, 3)
         scores, overlaps, labels = samples.T
@@ -318,10 +391,23 @@ def breakdown(hands_by_side, joints_by_name, hand_score_thr):
             f'{side}_box', scores, overlaps, int(labels.sum()), correct,
             'slot_accuracy', HAND_IOU_THRESHOLDS))
     for joint in REPORTED_JOINTS.values() if joints_by_name else ():
-        scores, overlaps, errors = np.asarray(joints_by_name[joint]).reshape(-1, 3).T
-        rows.append(metric_row(
-            joint, scores, overlaps, len(scores), errors <= 0.2, 'PCK@0.20',
-            POSE_OKS_THRESHOLDS))
+        scores, overlaps, errors, present, eligible = np.asarray(
+            joints_by_name[joint]).reshape(-1, 5).T
+        present = present.astype(bool)
+        eligible = eligible.astype(bool)
+        row = metric_row(
+            joint, scores[eligible], overlaps[eligible], int(present.sum()),
+            errors[present] <= 0.2, 'PCK@0.20', joint_oks_thresholds)
+        accepted = eligible & (scores >= joint_score_thr)
+        matched = overlaps >= joint_oks_thr
+        row.update(
+            absent=int((~present).sum()),
+            absent_predictions_in_ap=int((~present & eligible).sum()),
+            absent_fp_at_score_threshold=int((~present & accepted).sum()),
+            localization_fp_at_score_threshold=int((present & accepted & ~matched).sum()),
+            tp_at_score_threshold=int((accepted & matched).sum()),
+            fn_at_score_threshold=int((present & ~(accepted & matched)).sum()))
+        rows.append(row)
     return rows
 
 
@@ -336,7 +422,9 @@ def metric_row(name, scores, overlaps, positives, correct, accuracy_metric,
         'accuracy_percent': round(100 * correct.mean(), 4) if len(correct) else None,
         'accuracy_metric': accuracy_metric,
         'match_metric': 'IoU' if thresholds is HAND_IOU_THRESHOLDS else 'OKS',
-        'match_thresholds': ','.join(f'{threshold:.2f}' for threshold in thresholds),
+        'match_thresholds': ','.join(
+            f'{threshold:.2f}' if round(float(threshold), 2) == threshold
+            else str(float(threshold)) for threshold in thresholds),
         'positives': positives,
         'evaluated': len(scores),
     }
@@ -388,13 +476,17 @@ def checkpoint_epoch(path):
 
 def plot_results(args, results, summaries, epochs):
     figure, axes = plt.subplots(2, 3, figsize=(13, 7), constrained_layout=True)
+    joint_oks_thresholds = np.array([args.joint_oks_thr])
+    oks_label = f'OKS@{args.joint_oks_thr:g}'
     panels = [
         ('hand_ap', 'Hand box AP50', 'IoU threshold', HAND_IOU_THRESHOLDS),
         ('hand_recall', 'Hand box recall@0.50', 'IoU threshold', HAND_IOU_THRESHOLDS),
         ('hand_accuracy', f'Hand box accuracy@0.50 (score >= {args.hand_score_thr:g})',
          'IoU threshold', HAND_IOU_THRESHOLDS),
-        ('pose_ap', 'Body keypoint AP70', 'OKS threshold', POSE_OKS_THRESHOLDS),
-        ('pose_recall', 'Body keypoint recall@0.70', 'OKS threshold', POSE_OKS_THRESHOLDS),
+        ('pose_ap', f'Body keypoint AP ({oks_label})', 'OKS threshold', joint_oks_thresholds),
+        ('pose_recall', f'Body keypoint recall ({oks_label})', 'OKS threshold', joint_oks_thresholds),
+        ('joint_ap', f'Mean per-joint AP ({oks_label})', 'OKS threshold', joint_oks_thresholds),
+        ('joint_recall', f'Mean per-joint recall ({oks_label})', 'OKS threshold', joint_oks_thresholds),
         ('pck', 'Body keypoint accuracy (PCK)', 'Normalized distance threshold',
          PCK_THRESHOLDS),
     ]
@@ -455,15 +547,41 @@ def table_content(rows, truncation_rows):
     return title, columns, cells, note
 
 
-def save_table_report(rows, path, *, truncation_rows=()):
+def save_table_report(rows, path, *, truncation_rows=(), joint_score_thr=None,
+                      joint_oks_thr=JOINT_OKS_THRESHOLD, joint_outside_clip_px=0,
+                      truncated_shoulder_score_thr=0):
     title, columns, cells, note = table_content(rows, truncation_rows)
     lines = [f'# {title}', '',
              '| ' + ' | '.join(columns) + ' |',
              '| ' + ' | '.join(['---'] * len(columns)) + ' |']
     lines.extend('| ' + ' | '.join(cell) + ' |' for cell in cells)
     lines.extend(['', note, '',
-                  'Body keypoint AP and Recall use OKS@0.70. '
+                  f'Body keypoint AP and Recall use OKS@{joint_oks_thr:g}. '
                   'Hand box AP and Recall use IoU@0.50.', ''])
+    if joint_score_thr is not None:
+        lines.extend([
+            'For keypoint exports, missing joint annotations indicate absence. '
+            'Finite-score predictions inside the image enter per-joint AP, '
+            'including false positives at absent joints.',
+            f'The working score threshold for the per-joint counts in metrics.csv '
+            f'is {joint_score_thr:g}. PCK uses the annotated joints.',
+            '',
+        ])
+    if joint_outside_clip_px:
+        lines.extend([
+            f'Keypoints up to {joint_outside_clip_px:g} px beyond the image are '
+            'clipped to the outermost valid pixel on each out-of-frame axis. '
+            'Clipped predictions are assigned truncation probability 1.0 and retain '
+            'their original keypoint scores.',
+            '',
+        ])
+    if truncated_shoulder_score_thr:
+        lines.extend([
+            'A truncated shoulder is kept if its same-side elbow is inside the '
+            f'image and scores at least {joint_score_thr:g}, or the shoulder '
+            f'scores at least {truncated_shoulder_score_thr:g}.',
+            '',
+        ])
     path.write_text('\n'.join(lines), encoding='utf-8')
 
 
@@ -506,6 +624,16 @@ def add_evaluation_arguments(parser, *, require_source=False):
     parser.add_argument('--device', default='cuda:0')
     parser.add_argument('--hand-score-thr', type=float, default=0.5,
                         help='confidence threshold for hand accuracy only')
+    parser.add_argument('--joint-score-thr', type=float, default=JOINT_SCORE_THRESHOLD,
+                        help='confidence threshold for per-joint TP, FP and FN counts')
+    parser.add_argument('--joint-oks-thr', type=float, default=JOINT_OKS_THRESHOLD,
+                        help='OKS match threshold for body keypoints')
+    parser.add_argument('--joint-outside-clip-px', type=float, default=0,
+                        help='max out-of-frame distance per axis for clipping exported keypoints '
+                             'and marking them truncated (0 disables clipping)')
+    parser.add_argument('--truncated-shoulder-score-thr', type=float, default=0,
+                        help='minimum score for a truncated shoulder without an output '
+                             'on its same-side elbow (0 disables filtering)')
     parser.add_argument('--max-images', type=int, help='limit images per selected export type or COCO input')
 
 
@@ -520,6 +648,15 @@ def run_evaluation(args, parser):
         parser.error('--table requires a .png output path')
     if not 0 <= args.hand_score_thr <= 1:
         parser.error('--hand-score-thr must be between 0 and 1')
+    if not 0 <= args.joint_score_thr <= 1:
+        parser.error('--joint-score-thr must be between 0 and 1')
+    if not 0 < args.joint_oks_thr <= 1:
+        parser.error('--joint-oks-thr must be greater than 0 and at most 1')
+    if not np.isfinite(args.joint_outside_clip_px) or args.joint_outside_clip_px < 0:
+        parser.error('--joint-outside-clip-px must be a finite nonnegative distance')
+    if not (np.isfinite(args.truncated_shoulder_score_thr)
+            and args.truncated_shoulder_score_thr >= 0):
+        parser.error('--truncated-shoulder-score-thr must be finite and nonnegative')
     if args.max_images is not None and args.max_images <= 0:
         parser.error('--max-images must be positive')
 
@@ -544,6 +681,11 @@ def run_evaluation(args, parser):
         print(json.dumps({'counts': counts, 'excluded': excluded}), flush=True)
     if not samples:
         parser.error('no evaluable images in the selected data')
+    has_keypoint_exports = bool(counts.get('keypoint_2d_evaluated'))
+    if args.joint_outside_clip_px and not has_keypoint_exports:
+        parser.error('--joint-outside-clip-px requires keypoint_2d exports')
+    if args.truncated_shoulder_score_thr and not has_keypoint_exports:
+        parser.error('--truncated-shoulder-score-thr requires keypoint_2d exports')
     if args.output_dir:
         args.output_dir.mkdir(parents=True, exist_ok=True)
         if args.table is None:
@@ -569,9 +711,14 @@ def run_evaluation(args, parser):
         raise ValueError('No hand or keypoint labels were available for scoring.')
     if args.output_dir:
         save_table_report(table, args.output_dir / 'report.md',
-                          truncation_rows=truncation_table)
+                          truncation_rows=truncation_table,
+                          joint_score_thr=args.joint_score_thr if has_keypoint_exports else None,
+                          joint_oks_thr=args.joint_oks_thr,
+                          joint_outside_clip_px=args.joint_outside_clip_px,
+                          truncated_shoulder_score_thr=args.truncated_shoulder_score_thr)
         with (args.output_dir / 'metrics.csv').open('w', newline='', encoding='utf-8') as stream:
-            writer = csv.DictWriter(stream, fieldnames=table[0])
+            fieldnames = list(dict.fromkeys(key for row in table for key in row))
+            writer = csv.DictWriter(stream, fieldnames=fieldnames)
             writer.writeheader()
             writer.writerows(table)
         metadata = {
@@ -580,13 +727,15 @@ def run_evaluation(args, parser):
             'images': len(samples),
             'max_images': args.max_images,
             'hand_score_threshold': args.hand_score_thr,
+            'joint_score_threshold': args.joint_score_thr,
+            'joint_oks_threshold': args.joint_oks_thr,
             'counts': counts,
             'excluded': excluded,
             'rows': table,
             'truncation_score_threshold': TRUNCATION_THRESHOLD,
             'truncation_matching': {
                 'hand_iou': float(HAND_IOU_THRESHOLDS[0]),
-                'joint_oks': float(POSE_OKS_THRESHOLDS[0]),
+                'joint_oks': args.joint_oks_thr,
             },
             'truncation_rows': truncation_table,
         }
@@ -594,6 +743,11 @@ def run_evaluation(args, parser):
             metadata.update(hand_crop='egobody where present, otherwise full image',
                             joint_crop='full image', joint_oks_area='image area',
                             joint_pck_scale='longer image side')
+        if has_keypoint_exports:
+            metadata.update(joint_missing_label_policy='absent',
+                            joint_prediction_region='inside image',
+                            joint_outside_clip_px=args.joint_outside_clip_px,
+                            truncated_shoulder_score_thr=args.truncated_shoulder_score_thr)
         (args.output_dir / 'evaluation.json').write_text(
             json.dumps(metadata, indent=2) + '\n', encoding='utf-8')
     if args.out:

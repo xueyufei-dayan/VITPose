@@ -12,6 +12,10 @@ frames without a detection fall back to a full-frame box (egocentric wearer).
 The model's hand_detections from forward_test are already in original-image
 xyxy coordinates, so this script drives the model directly instead of using
 inference_top_down_pose_model, which drops hand_detections.
+Keypoints within 10 px of the outside of the image are clipped to the image
+edge and marked truncated before drawing and prelabel export.
+Truncated shoulders require an output for the same-side elbow or a shoulder
+score of at least 0.70.
 """
 import argparse
 import json
@@ -28,6 +32,9 @@ import torch
 from mmcv.parallel import MMDataParallel, collate, scatter
 from mmpose.apis import init_pose_model
 from mmpose.apis.inference import load_pose_checkpoint
+from mmpose.core.post_processing.post_transforms import (clip_near_boundary,
+                                                         filter_truncated_shoulders,
+                                                         keypoints_in_frame)
 from mmpose.datasets.dataset_info import DatasetInfo
 from mmpose.datasets.pipelines import Compose
 
@@ -107,22 +114,28 @@ def make_record(path, bbox_xyxy_score, data_cfg, bbox_id, dataset_info):
         dataset=dataset_info.dataset_name)
 
 
+def visible_keypoints(keypoints, width, height, threshold):
+    return keypoints_in_frame(keypoints, width, height) & (keypoints[:, 2] >= threshold)
+
+
 def draw_frame(img, keypoints, truncated, hand_boxes, hand_scores,
-               hand_truncated, kpt_thr, hand_score_thr):
+               hand_truncated, kpt_thr, hand_score_thr, *, visible=None):
     """Draw the arm skeleton (shoulder->elbow->wrist), truncation marks and
     hand boxes; returns the image."""
+    if visible is None:
+        height, width = img.shape[:2]
+        visible = visible_keypoints(keypoints, width, height, kpt_thr)
     for i, j in ARM_LINKS:
-        pi, pj = keypoints[i], keypoints[j]
-        if (not np.isfinite([pi, pj]).all()
-                or pi[2] < kpt_thr or pj[2] < kpt_thr):
+        if not (visible[i] and visible[j]):
             continue
+        pi, pj = keypoints[i], keypoints[j]
         color = LEFT_COLOR if i in (5, 7, 9) else RIGHT_COLOR
         cv2.line(img, (int(pi[0]), int(pi[1])), (int(pj[0]), int(pj[1])),
                  color, 3)
     for joint, name, _, _ in JOINTS:
-        x, y, score = keypoints[joint]
-        if not np.isfinite([x, y, score]).all() or score < kpt_thr:
+        if not visible[joint]:
             continue
+        x, y = keypoints[joint, :2]
         color = LEFT_COLOR if 'left' in name else RIGHT_COLOR
         cv2.circle(img, (int(x), int(y)), 5, color, -1)
         if truncated[joint] == 1:
@@ -163,15 +176,17 @@ def box_instance(category, box, width, height, score, truncated=False):
 
 def make_frame_record(path, frame_index, width, height, keypoints,
                       truncated, person_bbox_xyxy, hand_boxes, hand_scores,
-                      hand_truncated, kpt_thr, hand_score_thr, fallback):
+                      hand_truncated, kpt_thr, hand_score_thr, fallback,
+                      *, visible=None):
     """Build prelabel.json (keypoint_2d) and prelabel_detection.json
     (detection_2d) frame entries in the annotation-tool format."""
     kp_instances = []
+    if visible is None:
+        visible = visible_keypoints(keypoints, width, height, kpt_thr)
     for joint, name, category_id, _ in JOINTS:
-        x, y, score = map(float, keypoints[joint])
-        if not (math.isfinite(score) and score >= kpt_thr
-                and 0 <= x < width and 0 <= y < height):
+        if not visible[joint]:
             continue
+        x, y, score = map(float, keypoints[joint])
         kp_instances.append(dict(
             category=name, category_id=category_id,
             x=x, y=y, score=score,
@@ -281,6 +296,12 @@ def main():
     parser.add_argument('--kpt-thr', type=float, default=0.5,
                         help='draw/prelabel threshold; the task model '
                              'outputs compressed confidence on this domain')
+    parser.add_argument('--joint-outside-clip-px', type=float, default=10,
+                        help='max out-of-frame distance per axis for clipping and '
+                             'marking keypoints truncated (default: %(default)s; 0 disables clipping)')
+    parser.add_argument('--truncated-shoulder-score-thr', type=float, default=0.70,
+                        help='minimum score for a truncated shoulder without an output '
+                             'on its same-side elbow (default: %(default)s; 0 disables filtering)')
     parser.add_argument('--bbox-thr', type=float, default=0.3)
     parser.add_argument('--hand-score-thr', type=float, default=0.5,
                         help='minimum hand score for drawing and prelabels')
@@ -295,6 +316,11 @@ def main():
         parser.error('batch-size and max-width must be positive')
     if not all(map(math.isfinite, (args.kpt_thr, args.bbox_thr, args.hand_score_thr))):
         parser.error('score thresholds must be finite')
+    if not math.isfinite(args.joint_outside_clip_px) or args.joint_outside_clip_px < 0:
+        parser.error('--joint-outside-clip-px must be a finite nonnegative distance')
+    if not (math.isfinite(args.truncated_shoulder_score_thr)
+            and args.truncated_shoulder_score_thr >= 0):
+        parser.error('--truncated-shoulder-score-thr must be finite and nonnegative')
 
     image_dir = (args.input / 'camera_front'
                  if (args.input / 'camera_front').is_dir() else args.input)
@@ -334,8 +360,8 @@ def main():
     size = None
     kp_frames, det_frames = [], []
     stats = dict(frames=0, fallback_frames=0, skipped_joints=0,
-                 exported_joints=0, egobody_boxes=0, hand_boxes=0,
-                 hands_skipped_low_score=0)
+                 exported_joints=0, clipped_exported_joints=0, egobody_boxes=0, hand_boxes=0,
+                 hands_skipped_low_score=0, suppressed_truncated_shoulders=0)
     pending = []  # (path, img, record, person_bbox, fallback)
 
     @torch.no_grad()
@@ -365,10 +391,27 @@ def main():
                 hand_scores = hands['scores'][i]
                 hand_truncated = hands['truncated'][i]
             h, w = img.shape[:2]
+            clipped = None
+            if args.joint_outside_clip_px:
+                keypoints, clipped = clip_near_boundary(
+                    keypoints, w, h, args.joint_outside_clip_px)
+                truncated = truncated.copy()
+                truncated[clipped] = 1
+            visible = visible_keypoints(keypoints, w, h, args.kpt_thr)
+            if args.truncated_shoulder_score_thr:
+                allowed = filter_truncated_shoulders(
+                    keypoints, truncated == 1, visible, args.kpt_thr,
+                    args.truncated_shoulder_score_thr)
+                stats['suppressed_truncated_shoulders'] += int(np.count_nonzero(visible & ~allowed))
+                visible = allowed
+            if clipped is not None:
+                stats['clipped_exported_joints'] += sum(
+                    1 for joint, *_ in JOINTS
+                    if clipped[joint] and visible[joint])
             kp_frame, det_frame = make_frame_record(
                 path, stats['frames'], w, h, keypoints, truncated,
                 person_bbox, hand_boxes, hand_scores, hand_truncated,
-                args.kpt_thr, args.hand_score_thr, fallback)
+                args.kpt_thr, args.hand_score_thr, fallback, visible=visible)
             stats['skipped_joints'] += len(JOINTS) - len(kp_frame['instances'])
             stats['exported_joints'] += len(kp_frame['instances'])
             stats['egobody_boxes'] += sum(
@@ -389,7 +432,7 @@ def main():
                     frame['instances'].extend(extra['instances'])
                     frame['annotated'] = bool(frame['instances'])
             draw_frame(prediction, keypoints, truncated, hand_boxes, hand_scores,
-                       hand_truncated, args.kpt_thr, args.hand_score_thr)
+                       hand_truncated, args.kpt_thr, args.hand_score_thr, visible=visible)
             # All detections for a source frame are queued before flushing.
             if i + 1 < len(pending) and pending[i + 1][0] == path:
                 continue
@@ -467,6 +510,10 @@ def main():
         submission_frames=len(sampled_kp),
         submission_interval_seconds=SUBMISSION_INTERVAL_SECONDS,
         kpt_threshold=args.kpt_thr, bbox_threshold=args.bbox_thr,
+        joint_outside_clip_px=args.joint_outside_clip_px,
+        truncated_shoulder_score_thr=args.truncated_shoulder_score_thr,
+        suppressed_truncated_shoulders=stats['suppressed_truncated_shoulders'],
+        clipped_exported_joints=stats['clipped_exported_joints'],
         hand_score_threshold=args.hand_score_thr,
         fallback_full_frame=not args.no_fallback,
         fallback_frames=stats['fallback_frames'],
