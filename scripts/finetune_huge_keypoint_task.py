@@ -1,11 +1,13 @@
 """Fine-tune ViTPose+ Huge on arm landmarks or COCO WholeBody hand boxes."""
 import argparse
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+from tempfile import TemporaryFile
 
 import torch
 
@@ -124,6 +126,36 @@ def train_coco_hand_joint(checkpoint, data_root, work_dir, args, environment):
           resume_from=args.resume_from)
 
 
+def detect_training_person_boxes(data_root, weights, device, threshold):
+    """Run YOLO once on the images shared by both training stages."""
+    from mmcv import Config
+    from mmpose.datasets import build_dataset
+    from ultralytics import YOLO
+
+    cfg = Config.fromfile(str(STAGE2))
+    paths = {}
+    for split, subset in (('train', 'train'), ('test', 'eval')):
+        dataset = build_dataset(dict(cfg.data[split],
+                                     keypoint_dir=str(data_root / subset),
+                                     split='all', pipeline=[]))
+        paths.update(dict.fromkeys(str(Path(record['image_file']).absolute())
+                                   for record in dataset.db))
+
+    detector = YOLO(str(weights), task='detect')
+    print(f'Detecting people for pose training on {len(paths)} images', flush=True)
+    for i, path in enumerate(paths, 1):
+        boxes = detector.predict(path, classes=[0], conf=threshold, iou=0.7,
+                                 imgsz=640, max_det=1, device=device,
+                                 verbose=False)[0].boxes
+        if boxes is not None and len(boxes):
+            paths[path] = [*boxes.xyxy[0].tolist(), boxes.conf[0].item()]
+        if i % 250 == 0:
+            print(f'YOLO person detection: {i}/{len(paths)}', flush=True)
+    detected = sum(box is not None for box in paths.values())
+    print(f'Detected people in {detected}/{len(paths)} images', flush=True)
+    return paths
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--checkpoint', type=Path,
@@ -135,6 +167,14 @@ def main():
     parser.add_argument('--batch-size', type=int, default=16)
     parser.add_argument('--port', type=int, default=29512)
     parser.add_argument('--seed', type=int, default=0)
+    parser.add_argument('--stage1-checkpoint', type=Path,
+                        help='start Stage 2 from existing Stage 1 weights')
+    parser.add_argument('--yolo-weights', type=Path,
+                        default='/data_hdd/models/_DATA/yolodet_person/yolo11n.pt',
+                        help='local YOLO person detector weights for pose crops '
+                             'in both stages')
+    parser.add_argument('--yolo-device', default='cuda:0')
+    parser.add_argument('--yolo-bbox-thr', type=float, default=0.5)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--stage2', action='store_true',
                         help='fine-tune the last backbone block; reuse a '
@@ -142,6 +182,15 @@ def main():
     mode.add_argument('--coco-hand-joint', action='store_true',
                       help='train COCO body keypoints and WholeBody hand boxes')
     args = parser.parse_args()
+    if args.stage1_checkpoint is not None and not args.stage2:
+        parser.error('--stage1-checkpoint requires --stage2')
+    if args.yolo_weights is not None and args.coco_hand_joint:
+        parser.error('--yolo-weights applies to the arm landmark training stages')
+    for path in (args.stage1_checkpoint, args.yolo_weights):
+        if path is not None and not path.is_file():
+            parser.error(f'Checkpoint not found: {path}')
+    if not 0 <= args.yolo_bbox_thr <= 1:
+        parser.error('--yolo-bbox-thr must be between 0 and 1')
     if args.resume_from is not None:
         if not args.coco_hand_joint:
             parser.error('--resume-from requires --coco-hand-joint')
@@ -157,7 +206,8 @@ def main():
     existing = work_dir.exists() and any(work_dir.iterdir())
     if existing and not args.stage2 and args.resume_from is None:
         parser.error(f'Use an empty work directory: {work_dir}')
-    if not existing and args.resume_from is None and not checkpoint.is_file():
+    if (not existing and args.resume_from is None and
+            args.stage1_checkpoint is None and not checkpoint.is_file()):
         parser.error(f'Checkpoint not found: {checkpoint}')
     environment = os.environ.copy()
     python_path = environment.get('PYTHONPATH')
@@ -184,12 +234,16 @@ def main():
         f'data.samples_per_gpu={args.batch_size}',
     ]
     best_config = STAGE1
-    evaluation_dir = work_dir / ('eval_after_stage2' if existing else 'eval')
-    if existing:
+    reuse_stage1 = existing or args.stage1_checkpoint is not None
+    evaluation_dir = work_dir / ('eval_after_stage2' if reuse_stage1 else 'eval')
+    if reuse_stage1 and ((work_dir / 'stage2').exists() or evaluation_dir.exists()):
+        parser.error('Stage 2 or its evaluation directory already exists')
+    if args.stage1_checkpoint is not None:
+        best, best_epe = args.stage1_checkpoint.resolve(), float('inf')
+        stages = [(2, STAGE2)]
+    elif existing:
         from mmcv import Config
 
-        if (work_dir / 'stage2').exists() or evaluation_dir.exists():
-            parser.error('Stage 2 or its evaluation directory already exists')
         try:
             best, best_epe = best_checkpoint(
                 work_dir / 'stage1', Config.fromfile(str(STAGE1)).total_epochs)
@@ -204,22 +258,43 @@ def main():
         best_epe = float('inf')
         stages = [(1, STAGE1), (2, STAGE2)] if args.stage2 else [(1, STAGE1)]
 
-    for number, config in stages:
-        directory = work_dir / f'stage{number}'
-        directory.mkdir()
-        train(config, directory, best, options, args, environment)
-        candidate, epe = best_checkpoint(directory)
-        if epe < best_epe:
-            best, best_config, best_epe = candidate, config, epe
+    with ExitStack() as stack:
+        if args.yolo_weights is not None:
+            device = torch.device(args.yolo_device)
+            boxes = detect_training_person_boxes(
+                data_root, args.yolo_weights.resolve(), device,
+                args.yolo_bbox_thr)
+            if device.type == 'cuda':
+                torch.cuda.empty_cache()
+            # Child processes and distributed workers reopen this anonymous
+            # memory file while the launcher keeps its descriptor alive.
+            box_stream = stack.enter_context(TemporaryFile(
+                mode='w+', encoding='utf-8', dir='/dev/shm'))
+            json.dump(boxes, box_stream, allow_nan=False)
+            box_stream.flush()
+            del boxes
+            box_path = f'/proc/{os.getpid()}/fd/{box_stream.fileno()}'
+            options += [
+                f'data.{split}.person_bbox_file={box_path}'
+                for split in ('train', 'val', 'test')
+            ]
 
-    evaluation_dir.mkdir()
-    command = [sys.executable, 'tools/test.py', str(best_config), str(best),
-               '--work-dir', str(evaluation_dir),
-               '--cfg-options', *options]
-    with (evaluation_dir / 'evaluation.log').open('w') as stream:
-        print(f'Checkpoint: {best}', file=stream, flush=True)
-        result = subprocess.run(command, cwd=ROOT, env=environment,
-                                stdout=stream, stderr=subprocess.STDOUT)
+        for number, config in stages:
+            directory = work_dir / f'stage{number}'
+            directory.mkdir()
+            train(config, directory, best, options, args, environment)
+            candidate, epe = best_checkpoint(directory)
+            if epe < best_epe:
+                best, best_config, best_epe = candidate, config, epe
+
+        evaluation_dir.mkdir()
+        command = [sys.executable, 'tools/test.py', str(best_config), str(best),
+                   '--work-dir', str(evaluation_dir),
+                   '--cfg-options', *options]
+        with (evaluation_dir / 'evaluation.log').open('w') as stream:
+            print(f'Checkpoint: {best}', file=stream, flush=True)
+            result = subprocess.run(command, cwd=ROOT, env=environment,
+                                    stdout=stream, stderr=subprocess.STDOUT)
     log_path = evaluation_dir / 'evaluation.log'
     print(f'Chosen checkpoint: {best}\nEvaluation log: {log_path}', flush=True)
     result.check_returncode()

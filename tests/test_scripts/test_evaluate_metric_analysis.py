@@ -1,7 +1,7 @@
 import json
 
-from tools.analysis.evaluate_metric_analysis import (REPORTED_JOINTS, breakdown,
-                                                     load_export_samples)
+from scripts.evaluate_keypoint_task import (REPORTED_JOINTS, breakdown,
+                                            load_export_samples)
 
 
 def test_annotated_empty_keypoint_frame_contributes_negative_slots(tmp_path):
@@ -24,15 +24,15 @@ def test_annotated_empty_keypoint_frame_contributes_negative_slots(tmp_path):
 
 def test_joint_ap_counts_in_frame_predictions_on_absent_joints():
     samples = [
-        (1.0, -1.0, 0.0, False, False),  # Absent prediction outside the frame.
-        (0.9, -1.0, 0.0, False, True),  # High-scoring false positive.
-        (0.8, 0.85, 0.0, True, True),   # True positive at the default OKS threshold.
-        (0.7, 1.0, 0.0, True, False),   # Present joint, no in-frame prediction.
-        (0.4, -1.0, 0.0, False, True),  # Enters AP, below the working threshold.
+        (1.0, -1.0, False, False),  # Absent prediction outside the frame.
+        (0.9, -1.0, False, True),   # High-scoring false positive.
+        (0.8, 0.85, True, True),    # True positive at OKS 0.70.
+        (0.7, 1.0, True, False),    # Present joint, no in-frame prediction.
+        (0.4, -1.0, False, True),   # Enters AP, below the working threshold.
     ]
     joints = {name: [] for name in REPORTED_JOINTS.values()}
     joints['left_wrist'] = samples
-    row = next(row for row in breakdown({}, joints, 0.5)
+    row = next(row for row in breakdown({}, joints, 0.5, joint_oks_thr=0.7)
                if row['type'] == 'left_wrist')
 
     assert row['ap_percent'] == round(100 * 0.5 * 51 / 101, 4)
@@ -41,6 +41,7 @@ def test_joint_ap_counts_in_frame_predictions_on_absent_joints():
     assert row['absent_predictions_in_ap'] == 2
     assert row['absent_fp_at_score_threshold'] == 1
     assert row['tp_at_score_threshold'] == row['fn_at_score_threshold'] == 1
+    assert row['accuracy_percent'] == 60
 
     stricter = next(row for row in breakdown({}, joints, 0.5, joint_oks_thr=0.9)
                     if row['type'] == 'left_wrist')
@@ -49,3 +50,4 @@ def test_joint_ap_counts_in_frame_predictions_on_absent_joints():
     assert stricter['absent_fp_at_score_threshold'] == 1
     assert stricter['localization_fp_at_score_threshold'] == 1
     assert stricter['fn_at_score_threshold'] == 2
+    assert stricter['accuracy_percent'] == 40

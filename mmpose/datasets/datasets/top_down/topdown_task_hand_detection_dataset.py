@@ -24,7 +24,9 @@ class TopDownTaskHandDetectionDataset(Kpt2dSviewRgbImgTopDownDataset):
     weights, so only the hand detection head receives supervision. The
     egobody box (when annotated) provides the person crop; frames without
     one fall back to a full-frame crop. Use detection_dir=None for
-    keypoint-only data.
+    keypoint-only data. An optional person_bbox_file supplies YOLO boxes for
+    keypoint samples, keyed by absolute image path. Training supervision and
+    EPE use the annotated joints within the box expanded by 20 image pixels.
 
     Splits are made at task level: with ``val_ratio=0.2`` every fifth sorted
     task directory becomes a validation task, keeping same-video frames out
@@ -35,11 +37,12 @@ class TopDownTaskHandDetectionDataset(Kpt2dSviewRgbImgTopDownDataset):
     JOINT_NAMES = ('left_shoulder', 'right_shoulder', 'left_elbow',
                    'right_elbow', 'left_wrist', 'right_wrist')
     HAND_SLOTS = {'left_hand': 0, 'right_hand': 1}
+    PERSON_BOX_LABEL_MARGIN = 20.
 
     def __init__(self, keypoint_dir, detection_dir, data_cfg, pipeline,
                  dataset_info, test_mode=False, split='train',
                  val_ratio=0.2, keep_truncated=True,
-                 absent_hand_as_negative=True):
+                 absent_hand_as_negative=True, person_bbox_file=None):
         if split not in ('train', 'val', 'all'):
             raise ValueError('split must be train, val or all')
         if not 0 < val_ratio < 1:
@@ -48,6 +51,10 @@ class TopDownTaskHandDetectionDataset(Kpt2dSviewRgbImgTopDownDataset):
         self.val_ratio = val_ratio
         self.keep_truncated = keep_truncated
         self.absent_hand_as_negative = absent_hand_as_negative
+        self.person_boxes = None
+        if person_bbox_file is not None:
+            with open(person_bbox_file) as stream:
+                self.person_boxes = json.load(stream)
         super().__init__(ann_file='', img_prefix='', data_cfg=data_cfg,
                          pipeline=pipeline, dataset_info=dataset_info,
                          coco_style=False, test_mode=test_mode)
@@ -84,8 +91,35 @@ class TopDownTaskHandDetectionDataset(Kpt2dSviewRgbImgTopDownDataset):
                     f"found {task['task_type']}")
             yield directory, task
 
+    def _keypoint_crop(self, image, width, height, joints, visible):
+        aspect = self.ann_info['image_size'][0] / self.ann_info['image_size'][1]
+        if self.person_boxes is not None:
+            path = str(image.absolute())
+            if path not in self.person_boxes:
+                raise ValueError(f'Missing person box cache entry: {path}')
+            detection = self.person_boxes[path]
+            if detection is not None:
+                x1, y1, x2, y2, score = detection
+                w, h = x2 - x1, y2 - y1
+                center = np.array([x1 + w / 2, y1 + h / 2], dtype=np.float32)
+                crop_size = np.array([max(w, h * aspect), max(h, w / aspect)],
+                                     dtype=np.float32) * 1.25
+                margin = self.PERSON_BOX_LABEL_MARGIN
+                lower = [x1 - margin, y1 - margin]
+                upper = [x2 + margin, y2 + margin]
+                xy = joints[:, :2]
+                mask = ((xy >= lower) & (xy <= upper)).all(axis=1)
+                mask &= visible[:, 0] > 0
+                return [x1, y1, w, h], center, crop_size / 200, score, mask
+        center = np.array([width / 2, height / 2], dtype=np.float32)
+        scale = np.array([max(width, height * aspect), max(height, width / aspect)],
+                         dtype=np.float32) / 200 * 1.25
+        return [0, 0, width, height], center, scale, 1., None
+
     def _keypoint_records(self, root, start_id):
         records = []
+        fallback_count = 0
+        skipped_count = 0
         root = Path(root)
         for directory, task in self._task_dirs(root, 'keypoint_2d'):
             images = directory / 'images'
@@ -161,24 +195,32 @@ class TopDownTaskHandDetectionDataset(Kpt2dSviewRgbImgTopDownDataset):
                     truncation[joint] = attrs['truncation']
                 if duplicate or not visible.any():
                     continue
-                # Deterministic full-frame crop preserving the input aspect
-                # ratio, matching TopDownKeypointTaskDataset.
-                aspect = (self.ann_info['image_size'][0]
-                          / self.ann_info['image_size'][1])
-                crop_width = max(width, height * aspect)
-                crop_height = max(height, width / aspect)
-                records.append(dict(
-                    image_file=str(image),
-                    center=np.array([width / 2, height / 2],
-                                    dtype=np.float32),
-                    scale=np.array([crop_width, crop_height],
-                                   dtype=np.float32) / 200 * 1.25,
-                    bbox=[0, 0, width, height], rotation=0, bbox_score=1,
+                bbox, center, scale, score, mask = self._keypoint_crop(
+                    image, width, height, joints, visible)
+                if mask is not None and not self.test_mode:
+                    if not mask.any():
+                        skipped_count += 1
+                        continue
+                    joints[~mask] = 0
+                    visible[~mask] = 0
+                    truncation[~mask] = -1
+                fallback_count += bbox == [0, 0, width, height]
+                record = dict(
+                    image_file=str(image), center=center, scale=scale,
+                    bbox=bbox, rotation=0, bbox_score=score,
+                    pck_size=(width, height),
                     joints_3d=joints, joints_3d_visible=visible,
                     truncation=truncation,
                     hand_boxes=np.zeros((2, 4), dtype=np.float32),
                     hand_label=np.full(2, -1, dtype=np.int64),
-                    dataset=self.dataset_name, bbox_id=start_id + len(records)))
+                    dataset=self.dataset_name, bbox_id=start_id + len(records))
+                if mask is not None and self.test_mode:
+                    record['epe_mask'] = mask
+                records.append(record)
+        if self.person_boxes is not None:
+            logger.info('Person crops (%s): %d/%d full-frame fallbacks, '
+                        '%d skipped with no joints in the expanded box',
+                        self.split, fallback_count, len(records), skipped_count)
         return records
 
     def _detection_records(self, root, start_id):
@@ -344,8 +386,10 @@ class TopDownTaskHandDetectionDataset(Kpt2dSviewRgbImgTopDownDataset):
             mask = record['joints_3d_visible'][:, 0] > 0
             if mask.any():
                 delta = points[:, :2] - record['joints_3d'][:, :2]
-                errors.extend(np.linalg.norm(delta[mask], axis=1))
-                normalized = delta / np.array(record['bbox'][2:])
+                epe_mask = record.get('epe_mask', mask)
+                errors.extend(np.linalg.norm(delta[epe_mask], axis=1))
+                pck_size = record.get('pck_size', record['bbox'][2:])
+                normalized = delta / np.array(pck_size)
                 correct.extend(
                     np.linalg.norm(normalized[mask], axis=1) <= pck_thr)
                 if 'TruncationAccuracy' in metrics:

@@ -7,8 +7,9 @@ prelabel_detection.json for detection_2d). The submission package samples one
 frame every five seconds and shares the original images.zip between both label files
 in <output>/<sequence>/camera_front.
 
-Person boxes come from the existing vitpose_output/keypoints.json detections;
-frames without a detection fall back to a full-frame box (egocentric wearer).
+Person boxes come from YOLO when --yolo-weights is supplied, otherwise from
+keypoints.json when available. Frames without a detection fall back to a
+full-frame box (egocentric wearer).
 The model's hand_detections from forward_test are already in original-image
 xyxy coordinates, so this script drives the model directly instead of using
 inference_top_down_pose_model, which drops hand_detections.
@@ -278,10 +279,15 @@ def main():
     parser.add_argument('--config', required=True, type=str)
     parser.add_argument('--checkpoint', default='work_dirs/'
                         'ViTPose_task_hand_joint/stage2/best_EPE_epoch_21.pth')
-    parser.add_argument('--detections', type=Path,
-                        help='keypoints.json with person boxes; '
-                             'default <sequence>/vitpose_output/keypoints.json '
-                             'when present')
+    person_boxes = parser.add_mutually_exclusive_group()
+    person_boxes.add_argument('--detections', type=Path,
+                              help='keypoints.json with person boxes; '
+                                   'default <sequence>/vitpose_output/keypoints.json '
+                                   'when present')
+    person_boxes.add_argument('--yolo-weights', type=Path,
+                              default='/data_hdd/models/_DATA/yolodet_person/yolo11n.pt',
+                              help='local Ultralytics YOLO weights (COCO person '
+                                   'class 0) for detecting boxes on each frame')
     parser.add_argument('--output', type=Path, default=None,
                         help='default <input>/task_hand_joint_output; '
                              'submission files go in <output>/<sequence>/camera_front')
@@ -302,7 +308,8 @@ def main():
     parser.add_argument('--truncated-shoulder-score-thr', type=float, default=0.70,
                         help='minimum score for a truncated shoulder without an output '
                              'on its same-side elbow (default: %(default)s; 0 disables filtering)')
-    parser.add_argument('--bbox-thr', type=float, default=0.3)
+    parser.add_argument('--bbox-thr', type=float, default=0.3,
+                        help='minimum person-box score (also YOLO confidence)')
     parser.add_argument('--hand-score-thr', type=float, default=0.5,
                         help='minimum hand score for drawing and prelabels')
     parser.add_argument('--no-fallback', action='store_true',
@@ -316,6 +323,8 @@ def main():
         parser.error('batch-size and max-width must be positive')
     if not all(map(math.isfinite, (args.kpt_thr, args.bbox_thr, args.hand_score_thr))):
         parser.error('score thresholds must be finite')
+    if args.yolo_weights is not None and not 0 <= args.bbox_thr <= 1:
+        parser.error('--bbox-thr must be between 0 and 1 for YOLO')
     if not math.isfinite(args.joint_outside_clip_px) or args.joint_outside_clip_px < 0:
         parser.error('--joint-outside-clip-px must be a finite nonnegative distance')
     if not (math.isfinite(args.truncated_shoulder_score_thr)
@@ -332,15 +341,35 @@ def main():
     if not images:
         raise RuntimeError(f'No PNG/JPG images found in {image_dir}')
 
-    by_name = {}
+    device = torch.device(args.device)
+    if device.type not in ('cpu', 'cuda'):
+        parser.error('--device must be cpu or cuda[:index]')
+    if device.type == 'cuda' and device.index is None:
+        device = torch.device('cuda', torch.cuda.current_device())
     sequence = image_dir.parent if image_dir.name == 'camera_front' else image_dir
-    detection_file = args.detections or sequence / 'vitpose_output/keypoints.json'
-    if args.detections is not None or detection_file.exists():
-        with detection_file.open() as stream:
-            detections = json.load(stream)
-        for item in detections['items']:
-            for frame in item['frames']:
-                by_name[Path(frame['image']).name] = frame
+    by_name = {}
+    detector = None
+    detector_settings = None
+    if args.yolo_weights is not None:
+        if not args.yolo_weights.is_file():
+            parser.error(f'YOLO weights file not found: {args.yolo_weights}')
+        try:
+            from ultralytics import YOLO
+        except ModuleNotFoundError as exc:
+            if exc.name != 'ultralytics':
+                raise
+            parser.error('--yolo-weights requires ultralytics in the inference environment')
+        detector = YOLO(str(args.yolo_weights), task='detect')
+        detector_settings = dict(conf=args.bbox_thr, iou=0.7, imgsz=640,
+                                 classes=[0], device=device, verbose=False)
+    else:
+        detection_file = args.detections or sequence / 'vitpose_output/keypoints.json'
+        if args.detections is not None or detection_file.exists():
+            with detection_file.open() as stream:
+                detections = json.load(stream)
+            for item in detections['items']:
+                for frame in item['frames']:
+                    by_name[Path(frame['image']).name] = frame
 
     # This checkpoint was produced by our own training run (legacy MMCV format).
     os.environ['TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD'] = '1'
@@ -349,8 +378,8 @@ def main():
     pipeline = Compose(model.cfg.data.test.pipeline)
     data_cfg = model.cfg.data.test.data_cfg
     dataset_info = DatasetInfo(model.cfg.data.test.dataset_info)
-    if args.device.startswith('cuda'):
-        model = MMDataParallel(model.cuda(), device_ids=[0])
+    if device.type == 'cuda':
+        model = MMDataParallel(model.to(device), device_ids=[device.index])
 
     output = args.output or (args.input / 'task_hand_joint_output')
     submission_dir = output / sequence.resolve().name / 'camera_front'
@@ -372,12 +401,11 @@ def main():
         batch = [pipeline(dict(record)) for record in
                  (entry[2] for entry in pending)]
         data = collate(batch, samples_per_gpu=len(batch))
-        if args.device.startswith('cuda'):
+        if device.type == 'cuda':
             # MMDataParallel scatters DataContainers onto the GPU itself.
             result = model(return_loss=False, **data)
         else:
-            result = model(return_loss=False, **scatter(
-                data, [args.device])[0])
+            result = model(return_loss=False, **scatter(data, [-1])[0])
         prediction = None
         hands = result.get('hand_detections')
         joint_truncation = result.get('truncated')
@@ -472,8 +500,15 @@ def main():
                 raise RuntimeError(f'Cannot read {path}')
             people = []
             h, w = img.shape[:2]
-            for person in by_name.get(path.name, {}).get('people', []):
-                bbox = np.asarray(person['bbox_xyxy_score'], dtype=np.float32)
+            if detector is not None:
+                boxes = detector.predict(img, **detector_settings)[0].boxes
+                candidates = torch.cat((boxes.xyxy, boxes.conf[:, None]), dim=1)
+                candidates = candidates.cpu().numpy()
+            else:
+                candidates = (person['bbox_xyxy_score'] for person in
+                              by_name.get(path.name, {}).get('people', []))
+            for candidate in candidates:
+                bbox = np.asarray(candidate, dtype=np.float32)
                 x1, y1, x2, y2, score = bbox
                 if (np.isfinite(bbox).all() and score >= args.bbox_thr
                         and max(0, x1) < min(w, x2)
@@ -522,6 +557,11 @@ def main():
         egobody_boxes=stats['egobody_boxes'],
         hand_boxes=stats['hand_boxes'],
         hands_skipped_low_score=stats['hands_skipped_low_score'])
+    if detector is not None:
+        report['person_detector'] = dict(
+            type='ultralytics_yolo', weights=str(args.yolo_weights.resolve()),
+            confidence_threshold=detector_settings['conf'],
+            iou_threshold=detector_settings['iou'], imgsz=detector_settings['imgsz'])
     with (output / 'export_report.json').open('w', encoding='utf-8') as stream:
         json.dump(report, stream, ensure_ascii=False, indent=2,
                   allow_nan=False)
