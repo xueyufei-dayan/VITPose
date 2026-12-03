@@ -4,7 +4,81 @@ import platform
 import shutil
 import sys
 import warnings
+from pathlib import Path
+
 from setuptools import find_packages, setup
+from setuptools.command.build_py import build_py
+
+DYFLOW_BUNDLE = 'dyflow_bundle_vitpose'
+DYFLOW_VERSION = '1.0.0'
+DYFLOW_LAUNCHER = '''"""Run an entry point from the installed DYFlow ViTPose wheel."""
+
+import os
+import runpy
+import sys
+from pathlib import Path
+
+
+def main():
+    root = Path(__file__).resolve().parent
+    scripts = {"run_vitpose.py", "visualize_vitpose.py"}
+    if len(sys.argv) < 2 or sys.argv[1] not in scripts:
+        raise SystemExit("Expected run_vitpose.py or visualize_vitpose.py")
+    script = root / sys.argv[1]
+    os.chdir(root)
+    sys.path.insert(0, str(root))
+    sys.argv = [str(script), *sys.argv[2:]]
+    runpy.run_path(str(script), run_name="__main__")
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+class BuildDYFlowBundle(build_py):
+    """Create the DYFlow package in the build directory."""
+
+    def find_package_modules(self, package, package_dir):
+        # The package metadata lives at the root, but no root modules are implicit.
+        return []
+
+    @staticmethod
+    def runtime_files():
+        files = [Path(name) for name in ('run_vitpose.py', 'visualize_vitpose.py', 'LICENSE')]
+        for directory in ('configs', 'mmpose', 'mmcv_custom'):
+            files.extend(path for path in sorted(Path(directory).rglob('*.py'))
+                         if '__pycache__' not in path.parts and '.mim' not in path.parts)
+        return files
+
+    def get_source_files(self):
+        return super().get_source_files() + [str(path) for path in self.runtime_files()]
+
+    def run(self):
+        super().run()
+        bundle = Path(self.build_lib) / DYFLOW_BUNDLE
+        self.mkpath(str(bundle))
+        if not self.dry_run:
+            version = self.distribution.get_version()
+            (bundle / '__init__.py').write_text(f'__version__ = {version!r}\n', encoding='utf-8')
+            (bundle / '__main__.py').write_text(DYFLOW_LAUNCHER, encoding='utf-8')
+        for source in self.runtime_files():
+            target = bundle / source
+            self.mkpath(str(target.parent))
+            self.copy_file(str(source), str(target))
+
+
+def setup_dyflow():
+    setup(
+        name='dyflow-vitpose',
+        version=os.environ.get('DYFLOW_VITPOSE_VERSION', DYFLOW_VERSION),
+        python_requires='>=3.10',
+        license='Apache-2.0',
+        packages=[DYFLOW_BUNDLE],
+        package_dir={DYFLOW_BUNDLE: '.'},
+        cmdclass={'build_py': BuildDYFlowBundle},
+        options={'build': {'build_base': 'build/dyflow-vitpose'}},
+    )
 
 
 def readme():
@@ -17,15 +91,15 @@ version_file = 'mmpose/version.py'
 
 
 def get_version():
+    namespace = {}
     with open(version_file, 'r') as f:
-        exec(compile(f.read(), version_file, 'exec'))
-    import sys
+        exec(compile(f.read(), version_file, 'exec'), namespace)
 
     # return short version for sdist
     if 'sdist' in sys.argv or 'bdist_wheel' in sys.argv:
-        return locals()['short_version']
+        return namespace['short_version']
     else:
-        return locals()['__version__']
+        return namespace['__version__']
 
 
 def parse_requirements(fname='requirements.txt', with_version=True):
@@ -157,7 +231,7 @@ def add_mim_extension():
                 raise ValueError(f'Invalid mode {mode}')
 
 
-if __name__ == '__main__':
+def setup_mmpose():
     add_mim_extension()
     setup(
         name='mmpose',
@@ -168,7 +242,7 @@ if __name__ == '__main__':
         keywords='computer vision, pose estimation',
         long_description=readme(),
         long_description_content_type='text/markdown',
-        packages=find_packages(exclude=('configs', 'tools', 'tests')),
+        packages=find_packages(exclude=('configs', 'tools', 'tests', DYFLOW_BUNDLE)),
         include_package_data=True,
         package_data={'mmpose.ops': ['*/*.so']},
         classifiers=[
@@ -191,3 +265,13 @@ if __name__ == '__main__':
             'runtime': parse_requirements('requirements/runtime.txt')
         },
         zip_safe=False)
+
+
+if __name__ == '__main__':
+    package = os.environ.get('VITPOSE_PACKAGE', 'dyflow')
+    if package == 'dyflow':
+        setup_dyflow()
+    elif package == 'mmpose':
+        setup_mmpose()
+    else:
+        raise SystemExit(f'Unknown VITPOSE_PACKAGE: {package!r}')

@@ -11,6 +11,7 @@ work_eval/
 visualization/
 data/
 docs/
+dist/
 
 # Distribution / packaging
 .Python

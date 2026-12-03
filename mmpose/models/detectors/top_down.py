@@ -448,6 +448,9 @@ class TopDown(BasePose):
                      flipped_truncation_logits[:, [1, 0]]) * 0.5)
 
         if self.with_keypoint:
+            # The UDP decoder uses OpenCV, which requires float32 or float64 heatmaps.
+            if output_heatmap.dtype == np.float16:
+                output_heatmap = output_heatmap.astype(np.float32)
             keypoint_result = self.keypoint_head.decode(
                 img_metas, output_heatmap, img_size=[img_width, img_height])
             result.update(keypoint_result)
