@@ -128,7 +128,7 @@ def add_mim_extension():
     else:
         return
 
-    filenames = ['tools', 'configs', 'demo', 'model-index.yml']
+    filenames = ['scripts', 'tools', 'configs']
     repo_path = osp.dirname(__file__)
     mim_path = osp.join(repo_path, 'mmpose', '.mim')
     os.makedirs(mim_path, exist_ok=True)
@@ -168,7 +168,7 @@ if __name__ == '__main__':
         keywords='computer vision, pose estimation',
         long_description=readme(),
         long_description_content_type='text/markdown',
-        packages=find_packages(exclude=('configs', 'tools', 'demo')),
+        packages=find_packages(exclude=('configs', 'tools', 'tests')),
         include_package_data=True,
         package_data={'mmpose.ops': ['*/*.so']},
         classifiers=[

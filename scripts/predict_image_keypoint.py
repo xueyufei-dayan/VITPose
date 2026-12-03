@@ -5,7 +5,7 @@ one script that renders arm-skeleton + hand-box videos and images and exports
 prelabels in the annotation-tool format (prelabel.json for keypoint_2d,
 prelabel_detection.json for detection_2d). The submission package samples one
 frame every five seconds and shares the original images.zip between both label files
-in <output>/<sequence>/camera_front.
+in <output>/<sequence>/<camera>, defaulting to camera_front.
 
 Person boxes come from YOLO when --yolo-weights is supplied, otherwise from
 keypoints.json when available. Frames without a detection fall back to a
@@ -290,7 +290,7 @@ def main():
                                    'class 0) for detecting boxes on each frame')
     parser.add_argument('--output', type=Path, default=None,
                         help='default <input>/task_hand_joint_output; '
-                             'submission files go in <output>/<sequence>/camera_front')
+                             'submission files go in <output>/<sequence>/<camera>')
     parser.add_argument('--device', default='cuda:0')
     parser.add_argument('--batch-size', type=int, default=16)
     parser.add_argument('--stride', type=int, default=1)
@@ -346,7 +346,9 @@ def main():
         parser.error('--device must be cpu or cuda[:index]')
     if device.type == 'cuda' and device.index is None:
         device = torch.device('cuda', torch.cuda.current_device())
-    sequence = image_dir.parent if image_dir.name == 'camera_front' else image_dir
+    is_camera_dir = image_dir.name.startswith('camera_')
+    sequence = image_dir.parent if is_camera_dir else image_dir
+    camera = image_dir.name if is_camera_dir else 'camera_front'
     by_name = {}
     detector = None
     detector_settings = None
@@ -382,7 +384,7 @@ def main():
         model = MMDataParallel(model.to(device), device_ids=[device.index])
 
     output = args.output or (args.input / 'task_hand_joint_output')
-    submission_dir = output / sequence.resolve().name / 'camera_front'
+    submission_dir = output / sequence.resolve().name / camera
     prediction_dir = output / 'predictions'
     prediction_dir.mkdir(parents=True, exist_ok=True)
     writer = None
