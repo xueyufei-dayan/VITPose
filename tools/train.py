@@ -1,8 +1,11 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import argparse
 import copy
+import json
 import os
 import os.path as osp
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 import time
 import warnings
 
@@ -18,6 +21,101 @@ from mmpose.datasets import build_dataset
 from mmpose.models import build_posenet
 from mmpose.utils import collect_env, get_root_logger, setup_multi_processes
 import mmcv_custom
+
+
+def build_person_box_cache(path, specs, options, gpu_id, logger):
+    """Fill a per-run cache of YOLO crops before constructing the datasets."""
+    if options['batch_size'] <= 0:
+        raise ValueError('person_box_cache.batch_size must be positive')
+    names = dict.fromkeys(
+        str(Path(record['image_file']).absolute())
+        for spec in specs
+        for record in build_dataset(dict(spec, pipeline=[], test_mode=True,
+                                         with_body_boxes=False, person_bbox_file=None)).db)
+    images = {}
+    for name in names:
+        stat = Path(name).stat()
+        images[name] = [stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+    weights = Path(options['yolo_weights']).expanduser().resolve()
+    stat = weights.stat()
+    settings = dict(options, yolo_weights=str(weights),
+                    weight_signature=[stat.st_size, stat.st_mtime_ns])
+    cache = json.loads(path.read_text()) if path.is_file() else {}
+    previous_images, previous_boxes = {}, {}
+    if cache.get('detector') == settings:
+        previous_images = cache.get('images', {})
+        previous_boxes = cache.get('person_boxes', {})
+    boxes = {name: previous_boxes[name] for name, signature in images.items()
+             if previous_images.get(name) == signature and name in previous_boxes}
+    missing = [name for name in names if name not in boxes]
+    if cache.get('detector') == settings and not missing and len(boxes) == len(previous_boxes):
+        logger.info('Reusing %d YOLO person crops from %s', len(boxes), path)
+        return
+
+    if missing:
+        import cv2
+        from run_vitpose import build_yolo_detector, predict_people_yolo
+
+        logger.info('Preparing YOLO person crops for %d/%d images', len(missing), len(names))
+        device = f'cuda:{gpu_id}' if torch.cuda.is_available() else 'cpu'
+        args = argparse.Namespace(**options, max_persons=1, device=device)
+        detector = build_yolo_detector(weights)
+        for offset in range(0, len(missing), args.batch_size):
+            batch = missing[offset:offset + args.batch_size]
+            pixels = [cv2.imread(name, cv2.IMREAD_COLOR) for name in batch]
+            for name, image in zip(batch, pixels):
+                if image is None:
+                    raise RuntimeError(f'Failed to read {name}')
+            predictions = predict_people_yolo(detector, pixels, args)
+            for name, people in zip(batch, predictions):
+                person = people[0]
+                boxes[name] = None if 'bbox_source' in person else person['bbox'].tolist()
+            if offset % (args.batch_size * 25) == 0:
+                logger.info('YOLO person crops: %d/%d', offset + len(batch), len(missing))
+
+    with NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(dict(detector=settings, images=images, person_boxes=boxes),
+                      stream, allow_nan=False)
+            stream.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    detected = sum(box is not None for box in boxes.values())
+    logger.info('Saved YOLO person crop cache to %s (%d/%d detected)', path, detected, len(boxes))
+
+
+def prepare_person_box_cache(cfg, distributed, validate, logger):
+    options = cfg.get('person_box_cache')
+    if options is None:
+        return
+    splits = ('train', 'val', 'test') if validate or len(cfg.workflow) == 2 else ('train',)
+    specs = [cfg.data[split] for split in splits
+             if cfg.data.get(split, {}).get('with_body_boxes')]
+    if not specs:
+        return
+    path = Path(cfg.work_dir).resolve() / 'person_boxes.json'
+    rank, _ = get_dist_info()
+    error = [None]
+    if rank == 0:
+        try:
+            gpu_id = (torch.cuda.current_device() if distributed and torch.cuda.is_available()
+                      else cfg.gpu_ids[0])
+            build_person_box_cache(path, specs, options, gpu_id, logger)
+        except Exception as exc:
+            if not distributed:
+                raise
+            logger.exception('Could not prepare the YOLO person crops')
+            error[0] = str(exc)
+    if distributed:
+        torch.distributed.broadcast_object_list(error, src=0)
+        if error[0] is not None:
+            raise RuntimeError(f'Could not prepare the YOLO person crops: {error[0]}')
+    for spec in specs:
+        spec.person_bbox_file = str(path)
+
 
 def parse_args():
     parser = argparse.ArgumentParser(description='Train a pose model')
@@ -144,6 +242,7 @@ def main():
     timestamp = time.strftime('%Y%m%d_%H%M%S', time.localtime())
     log_file = osp.join(cfg.work_dir, f'{timestamp}.log')
     logger = get_root_logger(log_file=log_file, log_level=cfg.log_level)
+    prepare_person_box_cache(cfg, distributed, validate=not args.no_validate, logger=logger)
 
     # init the meta dict to record some important information such as
     # environment info and seed, which will be logged

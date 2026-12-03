@@ -21,12 +21,13 @@ class TopDownTaskHandDetectionDataset(Kpt2dSviewRgbImgTopDownDataset):
     (export category IDs 16..21 map to model joints 5..10) and unknown hand
     labels (-1), so only the pose and truncation heads receive supervision.
     detection_2d tasks contribute left/right hand boxes with zero keypoint
-    weights, so only the hand detection head receives supervision. The
-    egobody box (when annotated) provides the person crop; frames without
-    one fall back to a full-frame crop. Use detection_dir=None for
-    keypoint-only data. An optional person_bbox_file supplies YOLO boxes for
-    keypoint samples, keyed by absolute image path. Training supervision and
-    EPE use the annotated joints within the box expanded by 20 image pixels.
+    weights. By default the egobody box (when annotated) provides the person
+    crop; frames without one fall back to a full-frame crop. Set either data directory to None to
+    use only the other annotation type. An optional person_bbox_file supplies
+    YOLO boxes for keypoint samples, keyed by absolute image path. Training
+    supervision and EPE use joints within the box expanded by 20 image pixels.
+    With with_body_boxes=True, detection samples use the cached proposals as
+    crops and supervise body-box refinement with egobody annotations.
 
     Splits are made at task level: with ``val_ratio=0.2`` every fifth sorted
     task directory becomes a validation task, keeping same-video frames out
@@ -42,7 +43,8 @@ class TopDownTaskHandDetectionDataset(Kpt2dSviewRgbImgTopDownDataset):
     def __init__(self, keypoint_dir, detection_dir, data_cfg, pipeline,
                  dataset_info, test_mode=False, split='train',
                  val_ratio=0.2, keep_truncated=True,
-                 absent_hand_as_negative=True, person_bbox_file=None):
+                 absent_hand_as_negative=True, person_bbox_file=None,
+                 with_body_boxes=False):
         if split not in ('train', 'val', 'all'):
             raise ValueError('split must be train, val or all')
         if not 0 < val_ratio < 1:
@@ -51,10 +53,16 @@ class TopDownTaskHandDetectionDataset(Kpt2dSviewRgbImgTopDownDataset):
         self.val_ratio = val_ratio
         self.keep_truncated = keep_truncated
         self.absent_hand_as_negative = absent_hand_as_negative
+        self.with_body_boxes = with_body_boxes
+        if with_body_boxes and (person_bbox_file is None or
+                                keypoint_dir not in (None, 'None')):
+            raise ValueError('Body box refinement requires detection-only data '
+                             'and a person box cache')
         self.person_boxes = None
         if person_bbox_file is not None:
             with open(person_bbox_file) as stream:
-                self.person_boxes = json.load(stream)
+                cache = json.load(stream)
+            self.person_boxes = cache.get('person_boxes', cache)
         super().__init__(ann_file='', img_prefix='', data_cfg=data_cfg,
                          pipeline=pipeline, dataset_info=dataset_info,
                          coco_style=False, test_mode=test_mode)
@@ -91,13 +99,16 @@ class TopDownTaskHandDetectionDataset(Kpt2dSviewRgbImgTopDownDataset):
                     f"found {task['task_type']}")
             yield directory, task
 
+    def _cached_person_box(self, image):
+        path = str(image.absolute())
+        if path not in self.person_boxes:
+            raise ValueError(f'Missing person box cache entry: {path}')
+        return self.person_boxes[path]
+
     def _keypoint_crop(self, image, width, height, joints, visible):
         aspect = self.ann_info['image_size'][0] / self.ann_info['image_size'][1]
         if self.person_boxes is not None:
-            path = str(image.absolute())
-            if path not in self.person_boxes:
-                raise ValueError(f'Missing person box cache entry: {path}')
-            detection = self.person_boxes[path]
+            detection = self._cached_person_box(image)
             if detection is not None:
                 x1, y1, x2, y2, score = detection
                 w, h = x2 - x1, y2 - y1
@@ -248,6 +259,7 @@ class TopDownTaskHandDetectionDataset(Kpt2dSviewRgbImgTopDownDataset):
                 width, height = int(frame['width']), int(frame['height'])
                 hands = {0: None, 1: None}
                 body_box = None
+                duplicate = False
                 for instance in frame['instances']:
                     category = instance['category']
                     box = instance.get('bbox')
@@ -265,14 +277,26 @@ class TopDownTaskHandDetectionDataset(Kpt2dSviewRgbImgTopDownDataset):
                     elif category in self.HAND_SLOTS:
                         slot = self.HAND_SLOTS[category]
                         if hands[slot] is not None:
-                            raise ValueError(
-                                f'Duplicate {category} in frame {index}')
+                            logger.warning(
+                                'Skipping detection frame %s of %s: duplicate %s',
+                                index, directory, category)
+                            duplicate = True
+                            break
                         hands[slot] = (x, y, w, h)
                     else:
                         raise ValueError(
                             f'Unknown category: {category} in {directory}')
-                # Person crop from the egobody box, else the full frame.
-                if body_box is not None:
+                if duplicate:
+                    continue
+                proposal = (self._cached_person_box(image)
+                            if self.with_body_boxes else None)
+                bbox_score = 1.
+                if proposal is not None:
+                    x1, y1, x2, y2, bbox_score = proposal
+                    # The inference pipeline treats XYXY endpoints as inclusive.
+                    bbox = [x1, y1, x2 - x1 + 1., y2 - y1 + 1.]
+                    center, scale = self._xywh2cs(*bbox, padding=1.25)
+                elif not self.with_body_boxes and body_box is not None:
                     x, y, w, h = body_box
                     x1, y1 = max(0.0, x), max(0.0, y)
                     x2 = min(width - 1.0, x1 + w)
@@ -308,24 +332,41 @@ class TopDownTaskHandDetectionDataset(Kpt2dSviewRgbImgTopDownDataset):
                     hand_boxes[slot] = [x, y, w, h]
                 joints = np.zeros((17, 3), dtype=np.float32)
                 visible = np.zeros((17, 3), dtype=np.float32)
-                records.append(dict(
+                record = dict(
                     image_file=str(image), center=center, scale=scale,
-                    bbox=bbox, rotation=0, bbox_score=1,
+                    bbox=bbox, rotation=0, bbox_score=bbox_score,
                     joints_3d=joints, joints_3d_visible=visible,
                     truncation=np.full(17, -1, dtype=np.int64),
                     hand_boxes=hand_boxes, hand_label=labels,
                     dataset=self.dataset_name,
-                    bbox_id=start_id + len(records)))
+                    bbox_id=start_id + len(records))
+                if self.with_body_boxes:
+                    target = np.zeros(4, dtype=np.float32)
+                    if body_box is not None:
+                        x, y, w, h = body_box
+                        lo = np.clip([x, y], 0, [width, height])
+                        hi = np.clip([x + w, y + h], 0, [width, height])
+                        target = np.asarray([*lo, *(hi - lo)], dtype=np.float32)
+                    record.update(
+                        body_box=target,
+                        body_box_valid=np.bool_((target[2:] > 0).all()),
+                        image_size=(width, height),
+                        person_proposal=(proposal[:4] if proposal is not None
+                                         else [0, 0, width - 1, height - 1]))
+                records.append(record)
         return records
 
     def _get_db(self, keypoint_dir, detection_dir):
-        keypoint_records = self._keypoint_records(keypoint_dir, start_id=0)
         # MMCV's --cfg-options parser leaves None as a string.
-        if detection_dir is None or detection_dir == 'None':
-            return keypoint_records
-        detection_records = self._detection_records(
-            detection_dir, start_id=len(keypoint_records))
-        return keypoint_records + detection_records
+        if keypoint_dir in (None, 'None') and detection_dir in (None, 'None'):
+            raise ValueError('Provide keypoint_dir or detection_dir')
+        records = []
+        if keypoint_dir not in (None, 'None'):
+            records.extend(self._keypoint_records(keypoint_dir, start_id=0))
+        if detection_dir not in (None, 'None'):
+            records.extend(self._detection_records(
+                detection_dir, start_id=len(records)))
+        return records
 
     @staticmethod
     def _iou_xyxy(pred, gt):
@@ -339,14 +380,18 @@ class TopDownTaskHandDetectionDataset(Kpt2dSviewRgbImgTopDownDataset):
 
     def evaluate(self, results, res_folder=None, metric='EPE', pck_thr=0.05,
                  hand_score_thr=0.5, hand_iou_thr=0.5, **kwargs):
-        """Keypoint EPE/PCK plus hand-box existence accuracy and IoU@0.5.
+        """Evaluate keypoints, hands, and optional body box refinement.
 
         Duplicate IDs from distributed sampler padding are counted once.
         Unknown labels never contribute to the metrics.
         """
         metrics = [metric] if isinstance(metric, str) else metric
+        body_metrics = ('BodyBoxMeanIoU', 'BodyBoxIoU50', 'ProposalBoxMeanIoU')
         supported = ('EPE', 'PCK', 'TruncationAccuracy',
-                     'HandExistAccuracy', 'HandBoxIoU50')
+                     'HandExistAccuracy', 'HandBoxIoU50', *body_metrics)
+        evaluate_body = any(name in body_metrics for name in metrics)
+        if evaluate_body and not self.with_body_boxes:
+            raise ValueError('Body box metrics require with_body_boxes=True')
         for name in metrics:
             if name not in supported:
                 raise KeyError(f'Unsupported metric: {name}')
@@ -360,14 +405,23 @@ class TopDownTaskHandDetectionDataset(Kpt2dSviewRgbImgTopDownDataset):
                               [None] * len(batch['preds']))[i],
                     None if hand_detections is None else {
                         key: value[i]
-                        for key, value in hand_detections.items()}))
+                        for key, value in hand_detections.items()},
+                    batch['body_boxes'][i] if evaluate_body else None))
         errors, correct, classified = [], [], []
         exist_total, iou50_total = [], []
+        body_ious, proposal_ious = [], []
         for record in self.db:
             if record['bbox_id'] not in predictions:
                 raise ValueError(
                     f'Missing prediction for frame {record["bbox_id"]}')
-            points, probability, hands = predictions[record['bbox_id']]
+            points, probability, hands, body = predictions[record['bbox_id']]
+            if evaluate_body and record['body_box_valid']:
+                gt = record['body_box']
+                gt_xyxy = np.concatenate((gt[:2], gt[:2] + gt[2:]))
+                limits = record['image_size'] * 2
+                body_ious.append(self._iou_xyxy(np.clip(body, 0, limits), gt_xyxy))
+                proposal = np.clip(record['person_proposal'], 0, limits)
+                proposal_ious.append(self._iou_xyxy(proposal, gt_xyxy))
             label = record['hand_label']
             if hands is not None:
                 scores = np.asarray(hands['scores'], dtype=np.float64)
@@ -412,5 +466,10 @@ class TopDownTaskHandDetectionDataset(Kpt2dSviewRgbImgTopDownDataset):
             HandExistAccuracy=(float(np.mean(exist_total))
                                if exist_total else float('nan')),
             HandBoxIoU50=(float(np.mean(iou50_total))
-                          if iou50_total else float('nan')))
+                          if iou50_total else float('nan')),
+            BodyBoxMeanIoU=float(np.mean(body_ious)) if body_ious else float('nan'),
+            BodyBoxIoU50=(float(np.mean(np.asarray(body_ious) >= .5))
+                          if body_ious else float('nan')),
+            ProposalBoxMeanIoU=(float(np.mean(proposal_ious))
+                                if proposal_ious else float('nan')))
         return OrderedDict((name, values[name]) for name in metrics)

@@ -1,7 +1,8 @@
-"""Evaluate COCO or exported tasks and write per-joint metric tables.
+"""Evaluate COCO or exported tasks and report keypoint, hand and body box metrics.
 
-Model evaluation uses YOLO person crops with full-image fallback for
-keypoint exports and reports AP, Recall and Accuracy.
+Model evaluation uses YOLO person crops with full-image fallback for keypoint
+exports and models with body box refinement. Reports include hand AP/recall
+and body box IoU against egobody annotations when available.
 Use --predictions to score cached native predictions with pixel matching.
 
 Predictions JSONL: one row per frame, including empty predictions:
@@ -418,7 +419,7 @@ def export_tasks(root):
 
 
 def export_kind(root):
-    paths = export_tasks(root)
+    paths = export_tasks(root) or export_tasks(root / 'eval')
     if not paths:
         return None
     kind = json.loads(paths[0].read_text())['task_type']
@@ -436,6 +437,8 @@ def load_export_samples(root, kinds, max_images=None):
     for kind in kinds:
         task_root = root / kind if (root / kind).is_dir() else root
         tasks = export_tasks(task_root)
+        if not tasks:
+            tasks = export_tasks(task_root / 'eval')
         if not tasks:
             raise FileNotFoundError(f'No extracted annotation.json files under {task_root}')
         counts[kind + '_tasks'] = len(tasks)
@@ -461,8 +464,9 @@ def load_export_samples(root, kinds, max_images=None):
                     reason = 'no annotation'
                 elif len(set(ids)) != len(ids):
                     reason = 'duplicate categories, no person grouping'
-                elif any(not (0 <= item['x'] <= w and 0 <= item['y'] <= h)
-                         for item in frame['instances']):
+                elif kind == 'keypoint_2d' and any(
+                        not (0 <= item['x'] <= w and 0 <= item['y'] <= h)
+                        for item in frame['instances']):
                     reason = 'out-of-bounds coordinates'
                 if reason:
                     excluded.append(dict(task=task['task_name'], frame=index, reason=reason))
@@ -471,9 +475,11 @@ def load_export_samples(root, kinds, max_images=None):
                 if kind == 'detection_2d':
                     if set(ids) - {1, 2, 3}:
                         raise ValueError(f'Unexpected detection category in {path}')
-                    counts['detection_full_image_fallback'] += 3 not in items
+                    counts['detection_missing_egobody'] += 3 not in items
                     bbox = items[3]['bbox'] if 3 in items else [0, 0, w, h]
                     person = dict(bbox=bbox, num_keypoints=0)
+                    if 3 in items:
+                        person['body_box'] = bbox
                     for side, category in zip(HAND_SIDES, (1, 2)):
                         person[side + '_valid'] = category in items
                         if category in items:
@@ -499,13 +505,14 @@ def load_export_samples(root, kinds, max_images=None):
                 }
                 counts[kind + '_eligible'] += 1
                 if max_images is None or counts[kind + '_eligible'] <= max_images:
-                    image = dict(file_name=str(path), expected_size=(w, h))
+                    image = dict(file_name=str(path), expected_size=(w, h),
+                                 export_kind=kind)
                     samples.append((image, [person]))
                     counts[kind + '_evaluated'] += 1
     return samples, counts, excluded
 
 
-def hand_iou(box, target, width, height):
+def box_iou(box, target, width, height):
     target = np.asarray(target, dtype=float).copy()
     target[2:] += target[:2]
     boundary = [width, height, width, height]
@@ -513,22 +520,28 @@ def hand_iou(box, target, width, height):
     target = np.clip(target, 0, boundary)
     intersection = np.maximum(
         np.minimum(box[2:], target[2:]) - np.maximum(box[:2], target[:2]), 0)
-    union = (np.prod(box[2:] - box[:2]) + np.prod(target[2:] - target[:2])
+    union = (np.prod(np.maximum(box[2:] - box[:2], 0))
+             + np.prod(np.maximum(target[2:] - target[:2], 0))
              - np.prod(intersection))
     return float(np.prod(intersection) / union) if union > 0 else 0.0
 
 
-def ranked_metrics(scores, qualities, positives, thresholds):
+def ranked_metrics(scores, qualities, positives, thresholds, *, group_ties=False):
     """COCO-style 101-point interpolation for one prediction per known slot."""
     if not positives:
         raise ValueError('The selected images contain no positives for this task.')
     if not len(scores):
         return np.zeros_like(thresholds, dtype=float), np.zeros_like(thresholds, dtype=float)
-    order = np.argsort(-np.asarray(scores), kind='stable')
+    scores = np.asarray(scores)
+    order = np.argsort(-scores, kind='stable')
     matches = np.asarray(qualities)[order, None] >= thresholds
     true_positives = matches.cumsum(axis=0)
     recall = true_positives / positives
     precision = true_positives / np.arange(1, len(order) + 1)[:, None]
+    if group_ties:
+        ranked_scores = scores[order]
+        endpoints = np.r_[ranked_scores[1:] != ranked_scores[:-1], True]
+        recall, precision = recall[endpoints], precision[endpoints]
     precision = np.maximum.accumulate(precision[::-1], axis=0)[::-1]
     interpolated = []
     for recall_column, precision_column in zip(recall.T, precision.T):
@@ -547,10 +560,12 @@ def evaluate(args, checkpoint, samples, person_detector, person_boxes):
                                                              filter_truncated_shoulders,
                                                              keypoints_in_frame)
     from mmpose.datasets import DatasetInfo
+    from run_vitpose import predict_people_yolo
 
     cv2.setNumThreads(1)
     torch.set_num_threads(1)
-    device = torch.device(args.device)
+    yolo_args = argparse.Namespace(device=args.device, person_score_threshold=args.yolo_bbox_thr,
+                                   yolo_iou_threshold=0.7, yolo_imgsz=640, max_persons=1)
     joint_oks_thresholds = np.array([args.joint_oks_thr])
     shoulder_score_thr = args.truncated_shoulder_score_thr
     has_hand_labels = any(f'{side}_valid' in person
@@ -566,11 +581,14 @@ def evaluate(args, checkpoint, samples, person_detector, person_boxes):
                     and len(info.sigmas) == COCO_WHOLEBODY_JOINTS)
     if not is_wholebody and len(info.sigmas) != COCO_BODY_JOINTS:
         raise ValueError('Expected COCO body or COCO WholeBody keypoint order.')
-    load_pose_checkpoint(model, checkpoint)
+    load_pose_checkpoint(model, checkpoint, allow_missing_body_box=True)
+    with_body_boxes = hasattr(model, 'body_box_head')
+    use_detection_crops = with_body_boxes or model.cfg.data.test.get('with_body_boxes', False)
     variances = (2 * info.sigmas[:COCO_BODY_JOINTS])**2
     hand_scores, hand_overlaps, hand_labels = [], [], []
     pose_scores, pose_overlaps, keypoint_errors = [], [], []
     hands_by_side = defaultdict(list)
+    body_scores, body_overlaps = [], []
     joints_by_name = {}
     truncation = defaultdict(list)
     clipped_by_joint = Counter()
@@ -579,6 +597,7 @@ def evaluate(args, checkpoint, samples, person_detector, person_boxes):
 
     def capture_outputs(_module, _inputs, result):
         raw['hands'] = result.get('hand_detections')
+        raw['body_boxes'] = result.get('body_boxes')
         raw['joint_truncation'] = result.get('truncation_prob')
 
     with model.register_forward_hook(capture_outputs):
@@ -591,24 +610,28 @@ def evaluate(args, checkpoint, samples, person_detector, person_boxes):
             if 'expected_size' in image and (width, height) != image['expected_size']:
                 raise ValueError(f'Image dimensions differ from annotations: {path}')
             keypoint_export = people[0].get('missing_joints_are_absent', False)
-            boxes = [ann['bbox'] for ann in people] if not keypoint_export else []
-            if keypoint_export:
+            box_export = use_detection_crops and image.get('export_kind') == 'detection_2d'
+            box_format = 'xywh'
+            if keypoint_export or box_export:
                 if path not in person_boxes:
-                    detections = person_detector.predict(
-                        pixels, classes=[0], conf=args.yolo_bbox_thr, iou=0.7,
-                        imgsz=640, max_det=1, device=device,
-                        verbose=False)[0].boxes
-                    box = None
-                    if detections is not None and len(detections):
-                        x1, y1, x2, y2 = detections.xyxy[0].tolist()
-                        if np.isfinite([x1, y1, x2, y2]).all() and x2 > x1 and y2 > y1:
-                            box = [x1, y1, x2 - x1, y2 - y1]
-                    person_boxes[path] = box
-                boxes = [person_boxes[path] or [0, 0, width, height]]
+                    proposal = predict_people_yolo(person_detector, [pixels], yolo_args)[0][0]
+                    person_boxes[path] = (None if 'bbox_source' in proposal
+                                          else proposal['bbox'].tolist())
+                box = person_boxes[path]
+                if box_export:
+                    box_format = 'xyxy'
+                    boxes = [box[:4] if box is not None else [0, 0, width - 1, height - 1]]
+                elif box is not None:
+                    x1, y1, x2, y2 = box[:4]
+                    boxes = [[x1, y1, x2 - x1, y2 - y1]]
+                else:
+                    boxes = [[0, 0, width, height]]
+            else:
+                boxes = [ann['bbox'] for ann in people]
             raw.clear()
             poses, _ = inference_top_down_pose_model(
                 model, pixels, person_results=[{'bbox': box} for box in boxes],
-                format='xywh', dataset_info=info)
+                format=box_format, dataset_info=info)
             if len(poses) != len(people):
                 raise ValueError(f'Unexpected number of pose predictions for {path}')
             hands = raw.get('hands')
@@ -616,6 +639,13 @@ def evaluate(args, checkpoint, samples, person_detector, person_boxes):
             joint_truncation = raw.get('joint_truncation')
             for index, (ann, pose) in enumerate(zip(people, poses)):
                 truncation_labels = ann.get('truncation_labels', {})
+                if box_export and with_body_boxes and 'body_box' in ann:
+                    if raw['body_boxes'] is None:
+                        raise ValueError('Model forward pass did not return body boxes.')
+                    target_box = ann['body_box']
+                    body_scores.append(box[4] if box is not None else 0.)
+                    body_overlaps.append(
+                        box_iou(raw['body_boxes'][index], target_box, width, height))
                 for slot, side in enumerate(HAND_SIDES):
                     valid_key = f'{side}_valid'
                     if valid_key not in ann:
@@ -625,8 +655,8 @@ def evaluate(args, checkpoint, samples, person_detector, person_boxes):
                     present = bool(ann[valid_key])
                     overlap = -1.0
                     if present:
-                        overlap = hand_iou(hands['boxes'][index, slot],
-                                           ann[f'{side}_box'], width, height)
+                        overlap = box_iou(hands['boxes'][index, slot],
+                                          ann[f'{side}_box'], width, height)
                     hand_scores.append(float(hands['scores'][index, slot]))
                     hand_overlaps.append(overlap)
                     hand_labels.append(present)
@@ -725,6 +755,22 @@ def evaluate(args, checkpoint, samples, person_detector, person_boxes):
         curves['pck'] = (np.asarray(keypoint_errors)[:, None] <= PCK_THRESHOLDS).mean(axis=0)
     rows = breakdown(hands_by_side, joints_by_name, args.hand_score_thr,
                      args.joint_score_thr, args.joint_oks_thr)
+    if body_overlaps:
+        overlaps = np.asarray(body_overlaps)
+        mean_iou = overlaps.mean()
+        ap, recall = ranked_metrics(body_scores, overlaps, len(overlaps),
+                                    HAND_IOU_THRESHOLDS, group_ties=True)
+        curves['body_box_ap'] = ap
+        curves['body_box_recall'] = recall
+        curves['body_box_mean_iou'] = np.array([mean_iou])
+        curves['body_box_iou50'] = recall
+        rows.append(dict(type='body_box', ap_percent=round(100 * ap[0], 4),
+                         recall_percent=round(100 * recall[0], 4),
+                         accuracy_percent=round(100 * recall[0], 4),
+                         mean_iou_percent=round(100 * mean_iou, 4),
+                         accuracy_metric='IoU50', match_metric='IoU',
+                         match_thresholds='0.50', positives=len(overlaps),
+                         evaluated=len(overlaps)))
     if has_keypoint_exports:
         joint_rows = [row for row in rows if row['type'] in REPORTED_JOINTS.values()
                       and row['positives']]
@@ -737,7 +783,8 @@ def evaluate(args, checkpoint, samples, person_detector, person_boxes):
             if row['type'] in REPORTED_JOINTS.values():
                 row['clipped_predictions'] = clipped_by_joint[row['type']]
     attributes = [truncation_row(row['type'], truncation[row['type']])
-                  for row in rows] if truncation else []
+                  for row in rows if row['type'] in REPORTED_JOINTS.values()
+                  or row['type'] in ('lefthand_box', 'righthand_box')] if truncation else []
     if has_keypoint_exports:
         for attr in attributes:
             if attr['type'] in REPORTED_JOINTS.values():
@@ -758,9 +805,12 @@ def breakdown(hands_by_side, joints_by_name, hand_score_thr,
         accepted = scores >= hand_score_thr
         correct = ((accepted & (overlaps >= HAND_IOU_THRESHOLDS[0]))
                    | (~accepted & (labels == 0)))
-        rows.append(metric_row(
+        row = metric_row(
             f'{side}_box', scores, overlaps, int(labels.sum()), correct,
-            'slot_accuracy', HAND_IOU_THRESHOLDS))
+            'slot_accuracy', HAND_IOU_THRESHOLDS)
+        if labels.any():
+            row['mean_iou_percent'] = round(100 * overlaps[labels.astype(bool)].mean(), 4)
+        rows.append(row)
     for joint in REPORTED_JOINTS.values() if joints_by_name else ():
         scores, overlaps, present, eligible = np.asarray(
             joints_by_name[joint]).reshape(-1, 4).T
@@ -842,12 +892,11 @@ def summary(result):
 
 
 def checkpoint_epoch(path):
-    match = re.fullmatch(r'epoch_(\d+)\.pth', path.resolve().name)
+    match = re.fullmatch(r'(?:best_.+_)?epoch_(\d+)\.pth', path.resolve().name)
     return int(match[1]) if match else None
 
 
 def plot_results(args, results, summaries, epochs):
-    figure, axes = plt.subplots(2, 3, figsize=(13, 7), constrained_layout=True)
     joint_oks_thresholds = np.array([args.joint_oks_thr])
     oks_label = f'OKS@{args.joint_oks_thr:g}'
     panels = [
@@ -855,6 +904,9 @@ def plot_results(args, results, summaries, epochs):
         ('hand_recall', 'Hand box recall@0.50', 'IoU threshold', HAND_IOU_THRESHOLDS),
         ('hand_accuracy', f'Hand box accuracy@0.50 (score >= {args.hand_score_thr:g})',
          'IoU threshold', HAND_IOU_THRESHOLDS),
+        ('body_box_mean_iou', 'Body box mean IoU', '', [0]),
+        ('body_box_ap', 'Body box AP50 (YOLO score)', 'IoU threshold', HAND_IOU_THRESHOLDS),
+        ('body_box_iou50', 'Body box recall and accuracy', 'IoU threshold', HAND_IOU_THRESHOLDS),
         ('pose_ap', f'Body keypoint AP ({oks_label})', 'OKS threshold', joint_oks_thresholds),
         ('pose_recall', f'Body keypoint recall ({oks_label})', 'OKS threshold', joint_oks_thresholds),
         ('joint_ap', f'Mean per-joint AP ({oks_label})', 'OKS threshold', joint_oks_thresholds),
@@ -862,16 +914,21 @@ def plot_results(args, results, summaries, epochs):
         ('pck', 'Body keypoint accuracy (PCK)', 'Normalized distance threshold',
          PCK_THRESHOLDS),
     ]
-    panels = [panel for panel in panels if panel[0] in results[0]]
+    panels = [panel for panel in panels if any(panel[0] in result for result in results)]
+    columns = min(3, len(panels))
+    rows = (len(panels) + columns - 1) // columns
+    figure, axes = plt.subplots(rows, columns, squeeze=False,
+                                figsize=(4.3 * columns, 3.5 * rows),
+                                constrained_layout=True)
     use_epochs = all(epoch is not None for epoch in epochs)
     for axis, (key, title, xlabel, thresholds) in zip(axes.flat, panels):
         if len(results) == 1:
             x, y = thresholds, results[0][key]
             if len(thresholds) == 1:
-                axis.set_xticks(thresholds)
+                axis.set_xticks(thresholds if xlabel else [])
         else:
             x = epochs if use_epochs else np.arange(1, len(results) + 1)
-            y = [item[key] for item in summaries]
+            y = [item.get(key, np.nan) for item in summaries]
             xlabel = 'Epoch' if use_epochs else 'Checkpoint'
             if key == 'pck':
                 title += '@0.20'
@@ -881,7 +938,7 @@ def plot_results(args, results, summaries, epochs):
         axis.grid(alpha=0.25)
     for axis in list(axes.flat)[len(panels):]:
         axis.set_visible(False)
-    figure.suptitle('Hand box and body keypoint evaluation')
+    figure.suptitle('Keypoint and box evaluation')
     args.out.parent.mkdir(parents=True, exist_ok=True)
     figure.savefig(args.out, dpi=160)
     plt.close(figure)
@@ -900,17 +957,18 @@ def table_content(rows, truncation_rows):
 
     cells = []
     for row in rows:
-        label = row['type'].replace('lefthand', 'left_hand').replace(
-            'righthand', 'right_hand').replace('_', ' ').capitalize()
-        cell = [label, *(display(row[key]) for key in keys)]
+        label = ('Body box (egobody)' if row['type'] == 'body_box' else
+                 row['type'].replace('lefthand', 'left_hand').replace(
+                     'righthand', 'right_hand').replace('_', ' ').capitalize())
+        cell = [label, *(display(row.get(key)) for key in keys)]
         prefix = [Path(row['checkpoint']).name] if show_checkpoint else []
         cells.append([*prefix, *cell])
         attributes = truncation_by_row.get((row['checkpoint'], row['type']))
         if attributes is not None:
             cells.append([*prefix, f'{label} (truncation)',
-                          *(display(attributes[key]) for key in keys)])
+                          *(display(attributes.get(key)) for key in keys)])
 
-    title = 'Hand box and body keypoint evaluation'
+    title = 'Keypoint and box evaluation'
     if not show_checkpoint:
         title += f'  |  {Path(rows[0]["checkpoint"]).name}'
     note = ('Joint accuracy requires an accepted OKS match on annotated slots '
@@ -931,6 +989,12 @@ def save_table_report(rows, path, *, truncation_rows=(), joint_score_thr=None,
     lines.extend(['', note, '',
                   f'Body keypoint AP and Recall use OKS@{joint_oks_thr:g}. '
                   'Hand box AP and Recall use IoU@0.50.', ''])
+    if any(row['type'] == 'body_box' for row in rows):
+        lines.extend([
+            'Body box AP50 ranks refined boxes by YOLO person confidence. '
+            'Full-image fallback has score 0 and tied scores are evaluated together. '
+            'Body box recall and accuracy both count the fraction of labeled egobody boxes '
+            'with IoU ≥ 0.50.', ''])
     if joint_score_thr is not None:
         lines.extend([
             'For keypoint exports, missing joint annotations indicate absence. '
@@ -983,7 +1047,8 @@ def save_table_image(rows, path, *, truncation_rows=()):
 def add_evaluation_arguments(parser):
     source = parser.add_mutually_exclusive_group()
     source.add_argument('--ann-file', type=Path, help='COCO or COCO-WholeBody JSON')
-    source.add_argument('--data-root', type=Path, help='root of extracted 2D annotation exports')
+    source.add_argument('--data-root', type=Path,
+                        help='root of extracted 2D annotation exports; uses eval/ for split directories')
     parser.add_argument('--img-root', type=Path, help='image directory for --ann-file')
     parser.add_argument('--data-type', choices=('auto', *EXPORT_KINDS), default='auto',
                         help='export subset for --data-root (default: all available types)')
@@ -993,7 +1058,7 @@ def add_evaluation_arguments(parser):
     parser.add_argument('--table', type=Path, help='output per-side and per-joint PNG table')
     parser.add_argument('--device', default='cuda:0')
     parser.add_argument('--yolo-weights', type=Path, default=DEFAULT_YOLO_WEIGHTS,
-                        help='local YOLO person detector weights for keypoint exports')
+                        help='local YOLO weights for keypoint and body box evaluation')
     parser.add_argument('--yolo-bbox-thr', type=float, default=0.5,
                         help='minimum YOLO person detection confidence')
     parser.add_argument('--hand-score-thr', type=float, default=0.5,
@@ -1053,16 +1118,24 @@ def run_evaluation(args, parser):
     if not samples:
         parser.error('no evaluable images in the selected data')
     has_keypoint_exports = bool(counts.get('keypoint_2d_evaluated'))
+    has_detection_exports = bool(counts.get('detection_2d_evaluated'))
+    use_detection_crops = False
+    if has_detection_exports:
+        from mmcv import Config
+
+        config = Config.fromfile(str(args.config))
+        use_detection_crops = (config.model.get('body_box_head') is not None
+                               or config.data.test.get('with_body_boxes', False))
     if args.truncated_shoulder_score_thr and not has_keypoint_exports:
         parser.error('--truncated-shoulder-score-thr requires keypoint_2d exports')
     person_detector = None
     person_boxes = {}
-    if has_keypoint_exports:
+    if has_keypoint_exports or use_detection_crops:
         if not args.yolo_weights.is_file():
             parser.error(f'YOLO weights file not found: {args.yolo_weights}')
-        from ultralytics import YOLO
+        from run_vitpose import build_yolo_detector
 
-        person_detector = YOLO(str(args.yolo_weights), task='detect')
+        person_detector = build_yolo_detector(args.yolo_weights)
     if args.output_dir:
         args.output_dir.mkdir(parents=True, exist_ok=True)
         if args.table is None:
@@ -1087,6 +1160,11 @@ def run_evaluation(args, parser):
         }), flush=True)
     if not table:
         raise ValueError('No hand or keypoint labels were available for scoring.')
+    if has_detection_exports:
+        counts['detection_full_image_fallback'] = sum(
+            (person_boxes[args.img_root / image['file_name']] is None if use_detection_crops
+             else 'body_box' not in people[0])
+            for image, people in samples if image.get('export_kind') == 'detection_2d')
     if args.output_dir:
         save_table_report(table, args.output_dir / 'report.md',
                           truncation_rows=truncation_table,
@@ -1094,8 +1172,9 @@ def run_evaluation(args, parser):
                           joint_oks_thr=args.joint_oks_thr,
                           truncated_shoulder_score_thr=args.truncated_shoulder_score_thr)
         with (args.output_dir / 'metrics.csv').open('w', newline='', encoding='utf-8') as stream:
-            fieldnames = list(dict.fromkeys(key for row in table for key in row))
-            writer = csv.DictWriter(stream, fieldnames=fieldnames)
+            fieldnames = list(dict.fromkeys(key for row in table for key in row
+                                            if key != 'mean_iou_percent'))
+            writer = csv.DictWriter(stream, fieldnames=fieldnames, extrasaction='ignore')
             writer.writeheader()
             writer.writerows(table)
         metadata = {
@@ -1116,16 +1195,22 @@ def run_evaluation(args, parser):
             },
             'truncation_rows': truncation_table,
         }
-        if counts.get('detection_2d_evaluated'):
-            metadata['hand_crop'] = 'egobody where present, otherwise full image'
+        if has_detection_exports:
+            metadata['hand_crop'] = ('YOLO person box, otherwise full image' if use_detection_crops
+                                     else 'egobody where present, otherwise full image')
+        if any(row['type'] == 'body_box' for row in table):
+            metadata['body_box_ground_truth'] = 'egobody annotations in detection_2d'
+            metadata['body_box_ap_score'] = ('YOLO person confidence, 0 for full-image fallback, '
+                                             'equal scores evaluated together')
+        if has_keypoint_exports or use_detection_crops:
+            metadata.update(yolo_weights=str(args.yolo_weights.resolve()),
+                            yolo_bbox_threshold=args.yolo_bbox_thr,
+                            yolo_detected_frames=sum(box is not None for box in person_boxes.values()),
+                            yolo_missed_frames=sum(box is None for box in person_boxes.values()))
         if has_keypoint_exports:
             metadata.update(joint_crop='YOLO person box, otherwise full image',
                             joint_oks_area='area of the box used for inference',
                             joint_pck_scale='longer side of the box used for inference',
-                            yolo_weights=str(args.yolo_weights.resolve()),
-                            yolo_bbox_threshold=args.yolo_bbox_thr,
-                            yolo_detected_frames=sum(box is not None for box in person_boxes.values()),
-                            yolo_missed_frames=sum(box is None for box in person_boxes.values()),
                             joint_missing_label_policy='absent',
                             joint_prediction_region='inside image',
                             joint_outside_clip_px=JOINT_OUTSIDE_CLIP_PX,
@@ -1178,7 +1263,10 @@ def main(argv=None):
         from mmcv import Config
 
         test_config = Config.fromfile(str(args.config)).data.test
-        if test_config.get('keypoint_dir'):
+        if test_config.get('detection_dir') and (
+                args.data_type == 'detection_2d' or not test_config.get('keypoint_dir')):
+            args.data_root = Path(test_config.detection_dir)
+        elif test_config.get('keypoint_dir'):
             args.data_root = Path(test_config.keypoint_dir)
         elif test_config.type == 'TopDownKeypointTaskDataset':
             args.data_root = Path(test_config.ann_file).parent

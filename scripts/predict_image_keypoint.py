@@ -376,7 +376,7 @@ def main():
     # This checkpoint was produced by our own training run (legacy MMCV format).
     os.environ['TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD'] = '1'
     model = init_pose_model(args.config, device='cpu')
-    load_pose_checkpoint(model, args.checkpoint)
+    load_pose_checkpoint(model, args.checkpoint, allow_missing_body_box=True)
     pipeline = Compose(model.cfg.data.test.pipeline)
     data_cfg = model.cfg.data.test.data_cfg
     dataset_info = DatasetInfo(model.cfg.data.test.dataset_info)

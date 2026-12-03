@@ -48,11 +48,13 @@ def init_pose_model(config, checkpoint=None, device='cuda:0'):
     return model
 
 
-def load_pose_checkpoint(model, checkpoint):
+def load_pose_checkpoint(model, checkpoint, *, allow_missing_body_box=False):
     """Strictly load pose weights, including fused ViTPose+ WholeBody exports."""
     dataset_info = model.cfg.data.test.dataset_info
-    if (dataset_info['dataset_name'] != 'coco_wholebody'
-            or model.cfg.model.backbone.type != 'ViT'):
+    fused_wholebody = (dataset_info['dataset_name'] == 'coco_wholebody'
+                       and model.cfg.model.backbone.type == 'ViT')
+    optional_body_box = allow_missing_body_box and hasattr(model, 'body_box_head')
+    if not fused_wholebody and not optional_body_box:
         load_checkpoint(model, str(checkpoint), map_location='cpu', strict=True)
         return
 
@@ -62,7 +64,12 @@ def load_pose_checkpoint(model, checkpoint):
     expert_key = re.compile(
         r'(?:module\.)?backbone\.blocks\.\d+\.mlp\.experts\.\d+\.(?:weight|bias)')
     state = {re.sub(r'^module\.', '', key): value for key, value in state.items()
-             if not expert_key.fullmatch(key)}
+             if not (fused_wholebody and expert_key.fullmatch(key))}
+    # Legacy hand checkpoints lack the entire optional head. A partial head
+    # or a mismatch in any other module still fails strict loading.
+    if optional_body_box and not any(key.startswith('body_box_head.') for key in state):
+        del model.body_box_head
+        model.cfg.model.body_box_head = None
     load_state_dict(model, state, strict=True)
 
 

@@ -70,6 +70,11 @@ class TopDownRandomFlip:
             boxes[:, 0] = width - boxes[:, 0] - boxes[:, 2]
             results['hand_boxes'] = boxes[[1, 0]]
             results['hand_label'] = results['hand_label'][[1, 0]].copy()
+        if flipped and results.get('body_box_valid', False):
+            box = results['body_box'].copy()
+            width = img.shape[1] if not isinstance(img, list) else img[0].shape[1]
+            box[0] = width - 1 - box[0] - box[2]
+            results['body_box'] = box
 
         return results
 
@@ -310,6 +315,19 @@ class TopDownAffine:
             results['hand_truncation_target'] = truncation_target
             results['hand_box_crop_xyxy'] = transformed_xyxy
             results['hand_label'] = labels
+
+        if 'body_box' in results:
+            target = np.zeros(4, dtype=np.float32)
+            if results['body_box_valid']:
+                x, y, w, h = results['body_box']
+                corners = np.array([[x, y], [x + w, y], [x, y + h],
+                                    [x + w, y + h]], dtype=np.float32)
+                corners = warp_affine_joints(corners, trans)
+                lo, hi = corners.min(axis=0), corners.max(axis=0)
+                # The labeled body can extend outside an inaccurate proposal.
+                target[:2] = (lo + hi) * 0.5 / image_size
+                target[2:] = (hi - lo) / image_size
+            results['body_box_target'] = target
 
         return results
 

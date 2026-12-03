@@ -194,7 +194,8 @@ def render_frame(image, record, layout, args, hand_frame=None):
         for i in np.flatnonzero(valid):
             color = tuple(map(int, layout["keypoint_colors_bgr"][i])) if i < len(layout["keypoint_colors_bgr"]) else (0, 255, 0)
             cv2.circle(rendered, tuple(np.rint(points[i, :2]).astype(int)), args.radius, color, -1, cv2.LINE_AA)
-        box = np.asarray(person.get("bbox_xyxy_score", []), dtype=float)
+        box = np.asarray(person.get("body_bbox_xyxy", person.get("bbox_xyxy_score", [])),
+                         dtype=float)
         if len(box) >= 4 and np.isfinite(box[:4]).all():
             x1, y1, x2, y2 = box[:4]
             a = (int(np.clip(x1, 0, w - 1)), int(np.clip(y1, 0, h - 1)))

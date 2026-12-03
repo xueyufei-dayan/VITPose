@@ -25,6 +25,7 @@ VIDEO_SUFFIXES = {".mp4", ".mov", ".avi", ".mkv", ".m4v", ".webm"}
 WHOLEBODY_KEYPOINT_COUNT = 133
 JOINT_OUTSIDE_CLIP_PX = 20
 HAND_CATEGORIES = (("left_hand", "1", "左手"), ("right_hand", "2", "右手"))
+BODY_CATEGORY = ("egobody", "3", "人体")
 
 
 BODY_KEYPOINT_NAMES = (
@@ -50,22 +51,17 @@ BODY_KEYPOINT_NAMES = (
 
 def parse_args():
     script_dir = Path(__file__).resolve().parent
-    default_checkpoint = Path(
-        "/mnt/nfs_data1/dyflow-zhaoyang/models/_DATA/vitpose_ckpts/"
-        "stage2_epoch_30_with_coco_hand.pth"
-    )
+    config_dir = script_dir / "configs/body/2d_kpt_sview_rgb_img/topdown_heatmap/coco"
+    default_config = config_dir / "ViTPose_huge_stage2_coco_hand_256x192.py"
+    default_checkpoint = Path("/mnt/nfs_data1/dyflow-zhaoyang/models/_DATA/vitpose_ckpts/best_BodyBoxMeanIoU_epoch_8.pth")
     mounted_checkpoint = Path("/models/vitpose_ckpts") / default_checkpoint.name
     if not default_checkpoint.is_file() and mounted_checkpoint.is_file():
         default_checkpoint = mounted_checkpoint
-    default_config = (
-        script_dir / "configs/body/2d_kpt_sview_rgb_img/topdown_heatmap/coco"
-        / "ViTPose_huge_stage2_coco_hand_256x192.py"
-    )
     default_yolo_weights = Path("/models/yolodet_person/yolo11n.pt")
     if not default_yolo_weights.is_file():
         default_yolo_weights = Path("/data_hdd/models/_DATA/yolodet_person/yolo11n.pt")
     parser = argparse.ArgumentParser(
-        description="Run YOLO person detection and export ViTPose keypoints and hand boxes as JSON."
+        description="Run YOLO and ViTPose and export keypoints, hand boxes and body boxes as JSON."
     )
     input_group = parser.add_mutually_exclusive_group(required=True)
     input_group.add_argument(
@@ -114,12 +110,12 @@ def parse_args():
     parser.add_argument(
         "--vitpose-weights",
         default=str(default_checkpoint),
-        help="Local ViTPose checkpoint.",
+        help="Local ViTPose checkpoint (default: best_BodyBoxMeanIoU_epoch_8.pth).",
     )
     parser.add_argument(
         "--vitpose-config",
         default=str(default_config),
-        help="ViTPose model config.",
+        help="ViTPose model config. Set this for a custom checkpoint architecture.",
     )
     parser.add_argument("--device", default="cuda:0", help="Torch device, e.g. cuda:0 or cpu.")
     parser.add_argument(
@@ -137,13 +133,16 @@ def parse_args():
     )
     parser.add_argument("--frame-step", type=int, default=1, help="Process every Nth video frame.")
     parser.add_argument("--max-frames", type=int, default=None, help="Optional processed-frame limit.")
-    parser.add_argument("--batch-size", type=int, default=16, help="Attribute images per batch.")
-    parser.add_argument("--decode-workers", type=int, default=4, help="Parallel image decoders.")
+    parser.add_argument("--batch-size", type=int, default=16,
+                        help="Images per inference batch for directories or attribute.json.")
+    parser.add_argument("--decode-workers", type=int,
+                        help="Parallel image readers (default: up to 16 for directories, "
+                             "4 for attribute.json).")
     parser.add_argument("--pose-precision", choices=("fp32", "fp16"), default="fp32",
                         help="CUDA pose inference precision.")
     parser.add_argument(
         "--visualize", action="store_true",
-        help="Save rendered arm keypoints and hand boxes as images and video under output-dir/vis.",
+        help="Save rendered images in output-dir/vis and visualization videos in output-dir.",
     )
     parser.add_argument(
         "--visualization-fps", type=float,
@@ -158,6 +157,9 @@ def parse_args():
         help="Minimum hand box score for export and visualization (default: 0.5).",
     )
     args = parser.parse_args()
+    if args.decode_workers is None:
+        directory_input = args.input is not None and Path(args.input).expanduser().is_dir()
+        args.decode_workers = min(16, os.cpu_count() or 1) if directory_input else 4
     if args.batch_size <= 0 or args.decode_workers <= 0:
         parser.error("--batch-size and --decode-workers must be positive.")
     if len(set(args.camera_name)) != len(args.camera_name) or any(
@@ -206,7 +208,7 @@ def build_vitpose(config_path, weights_path, device):
     if not weights_path.is_file():
         raise FileNotFoundError(f"ViTPose checkpoint not found: {weights_path}")
     model = init_pose_model(str(config_path), device="cpu")
-    load_pose_checkpoint(model, weights_path)
+    load_pose_checkpoint(model, weights_path, allow_missing_body_box=True)
     # Use the configured test dataset pipeline, which collects bbox_id for batches.
     model.cfg.test_pipeline = model.cfg.data.test.pipeline
     model.cfg.data_cfg = model.cfg.data.test.data_cfg
@@ -313,7 +315,7 @@ def assign_elbows_by_image_side(pose_results):
     return pose_results
 
 
-def infer_frames(detector, pose_model, images, args):
+def infer_frames(detector, pose_model, images, args, *, group_yolo_by_shape=False):
     """Batch YOLO and pose inference while preserving per-frame detection order."""
     from mmcv.parallel import collate, scatter
     from mmpose.apis.inference import _box2cs, _xyxy2xywh
@@ -326,7 +328,18 @@ def infer_frames(detector, pose_model, images, args):
         pose_model._inference_pipeline = Compose(cfg.test_pipeline)
         pose_model._inference_dataset = DatasetInfo(cfg.data.test.dataset_info)
     dataset = pose_model._inference_dataset
-    detections = predict_people_yolo(detector, images, args)
+    if group_yolo_by_shape:
+        # Ultralytics uses a different letterbox for batches of mixed sizes.
+        indices_by_shape = {}
+        for index, image in enumerate(images):
+            indices_by_shape.setdefault(image.shape, []).append(index)
+        detections = [None] * len(images)
+        for indices in indices_by_shape.values():
+            predictions = predict_people_yolo(detector, [images[i] for i in indices], args)
+            for index, people in zip(indices, predictions):
+                detections[index] = people
+    else:
+        detections = predict_people_yolo(detector, images, args)
     samples = []
     for image, people in zip(images, detections):
         for person in people:
@@ -355,6 +368,7 @@ def infer_frames(detector, pose_model, images, args):
     if len(result["preds"]) != len(samples):
         raise RuntimeError("ViTPose returned a different number of poses than person boxes")
     hands = result.get("hand_detections")
+    body_boxes = result.get("body_boxes")
     truncation = result.get("truncated")
     index = 0
     for image, people in zip(images, detections):
@@ -367,6 +381,12 @@ def infer_frames(detector, pose_model, images, args):
                 pose["hand_boxes"] = hands["boxes"][index]
                 pose["hand_scores"] = hands["scores"][index]
                 pose["hand_truncated"] = hands["truncated"][index]
+            if body_boxes is not None:
+                box = body_boxes[index]
+                clipped = np.clip(box, 0, [width, height, width, height])
+                if np.isfinite(box).all() and (clipped[2:] > clipped[:2]).all():
+                    pose["body_bbox_xyxy"] = clipped
+                    pose["body_bbox_clipped"] = bool((box != clipped).any())
             index += 1
         if args.assign_elbows_by_image_side:
             assign_elbows_by_image_side(people)
@@ -408,6 +428,8 @@ def serialize_pose_results(pose_results):
         }
         if "bbox_source" in pose:
             item["bbox_source"] = pose["bbox_source"]
+        if "body_bbox_xyxy" in pose:
+            item["body_bbox_xyxy"] = [round(float(v), 6) for v in pose["body_bbox_xyxy"]]
         people.append(item)
     return people
 
@@ -416,11 +438,17 @@ def make_hand_frame(poses, image, file_name, frame_index, threshold):
     height, width = image.shape[:2]
     instances = []
     for pose in poses:
-        for (category, category_id, _), box, score, truncated in zip(
-            HAND_CATEGORIES, pose.get("hand_boxes", ()),
-            pose.get("hand_scores", ()), pose.get("hand_truncated", ()),
-        ):
-            if not np.isfinite(score) or score < threshold or not np.isfinite(box).all():
+        hands = zip(HAND_CATEGORIES, pose.get("hand_boxes", ()),
+                    pose.get("hand_scores", ()), pose.get("hand_truncated", ()))
+        detections = [(category, box, score, truncated)
+                      for category, box, score, truncated in hands if score >= threshold]
+        if "body_bbox_xyxy" in pose:
+            proposal_score = (0.0 if pose.get("bbox_source") == "full-frame-fallback"
+                              else float(pose["bbox"][4]))
+            detections.append((BODY_CATEGORY, pose["body_bbox_xyxy"],
+                               proposal_score, pose["body_bbox_clipped"]))
+        for (category, category_id, _), box, score, truncated in detections:
+            if not np.isfinite(score) or not np.isfinite(box).all():
                 continue
             x1, y1, x2, y2 = map(float, box)
             x, y = max(0.0, x1), max(0.0, y1)
@@ -450,7 +478,7 @@ def make_hand_frame(poses, image, file_name, frame_index, threshold):
     }
 
 
-def hand_export(frames):
+def hand_export(frames, with_body=False):
     def attribute(name, note, values):
         return {
             "enum": values, "name": name, "note": note,
@@ -458,6 +486,7 @@ def hand_export(frames):
             "default": name, "options": [name], "default_value": 0,
         }
 
+    categories = HAND_CATEGORIES + (BODY_CATEGORY,) if with_body else HAND_CATEGORIES
     return {
         "task_type": "detection_2d",
         "version": "prelabel-v1.0",
@@ -465,7 +494,7 @@ def hand_export(frames):
         "attr_config": {
             "level1": [
                 {"id": category_id, "name": category, "note": note}
-                for category, category_id, note in HAND_CATEGORIES
+                for category, category_id, note in categories
             ],
             "level2": [
                 attribute("occlusion", "遮挡", [0, 1]),
@@ -500,26 +529,27 @@ class PoseVisualizer:
         "left_hand": ((5, 7, 9), (255, 128, 0)),
         "right_hand": ((6, 8, 10), (0, 153, 255)),
     }
+    BOX_LABELS = {"left_hand": "Left hand", "right_hand": "Right hand", "egobody": "Body"}
 
-    def __init__(self, directory, args):
+    def __init__(self, directory, args, *, video_path):
         self.directory = directory
         self.directory.mkdir(parents=True, exist_ok=True)
         self.keypoint_threshold = args.keypoint_score_threshold
-        self.video_path = self.directory / "visualization.mp4"
+        self.video_path = video_path
         self.video_fps = args.visualization_fps or 30
         self.writer = None
         self.video_size = None
         self.image_names = set()
 
     @staticmethod
-    def draw_dashed_box(image, x1, y1, x2, y2, color):
-        dash, gap = 6, 4
+    def draw_dashed_box(image, x1, y1, x2, y2, color, thickness=2):
+        dash, gap = 3 * thickness, 2 * thickness
         for y in (y1, y2):
             for x in range(x1, x2, dash + gap):
-                cv2.line(image, (x, y), (min(x + dash, x2), y), color, 2, cv2.LINE_AA)
+                cv2.line(image, (x, y), (min(x + dash, x2), y), color, thickness, cv2.LINE_AA)
         for x in (x1, x2):
             for y in range(y1, y2, dash + gap):
-                cv2.line(image, (x, y), (x, min(y + dash, y2)), color, 2, cv2.LINE_AA)
+                cv2.line(image, (x, y), (x, min(y + dash, y2)), color, thickness, cv2.LINE_AA)
 
     @classmethod
     def draw(cls, image, poses, hand_instances, keypoint_threshold, radius=4, thickness=2):
@@ -545,15 +575,29 @@ class PoseVisualizer:
                     else:
                         cv2.circle(rendered, point, radius, color, -1, cv2.LINE_AA)
 
-        for hand in hand_instances:
-            _, color = cls.ARM_STYLES[hand["category"]]
-            x, y, w, h = hand["bbox"]
+        box_thickness = max(thickness, round(width / 800), 1)
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        font_scale = max(0.55, min(1.6, width / 2000))
+        font_thickness = max(1, round(font_scale * 1.8))
+        for instance in sorted(hand_instances, key=lambda item: item["category"] != BODY_CATEGORY[0]):
+            category = instance["category"]
+            color = ((80, 210, 80) if category == BODY_CATEGORY[0]
+                     else cls.ARM_STYLES[category][1])
+            x, y, w, h = instance["bbox"]
             x1, y1 = int(x), int(y)
             x2, y2 = min(width - 1, int(x + w)), min(height - 1, int(y + h))
-            if hand["attrs"]["level_2"]["truncation"] == 1:
-                cls.draw_dashed_box(rendered, x1, y1, x2, y2, color)
+            if instance["attrs"]["level_2"]["truncation"] == 1:
+                cls.draw_dashed_box(rendered, x1, y1, x2, y2, color, box_thickness)
             else:
-                cv2.rectangle(rendered, (x1, y1), (x2, y2), color, 2, cv2.LINE_AA)
+                cv2.rectangle(rendered, (x1, y1), (x2, y2), color, box_thickness, cv2.LINE_AA)
+            label = cls.BOX_LABELS[category]
+            (text_width, text_height), _ = cv2.getTextSize(label, font, font_scale, font_thickness)
+            text_x = max(0, min(x1, width - text_width - 1))
+            text_y = y1 - 5 if y1 >= text_height + 5 else min(height - 1, y1 + text_height + 5)
+            cv2.putText(rendered, label, (text_x, text_y), font, font_scale,
+                        (0, 0, 0), font_thickness + 3, cv2.LINE_AA)
+            cv2.putText(rendered, label, (text_x, text_y), font, font_scale,
+                        color, font_thickness, cv2.LINE_AA)
         return rendered
 
     def save_image(self, image, poses, hand_instances, image_path, frame_index):
@@ -580,15 +624,21 @@ class PoseVisualizer:
         self.writer.write(fit_video_frame(image, self.video_size))
 
     def close(self):
-        if self.writer is not None:
+        if self.writer is not None and self.writer.isOpened():
             self.writer.release()
+            print(f"Saved visualization video: {self.video_path}")
+
+
+def read_image(path):
+    image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    if image is None:
+        raise RuntimeError(f"Failed to read image: {path}")
+    return image
 
 
 def process_image(detector, pose_model, image_path, args, hand_frames,
                   visualizer=None, frame_index=0):
-    image = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
-    if image is None:
-        raise RuntimeError(f"Failed to read image: {image_path}")
+    image = read_image(image_path)
     poses = infer_frames(detector, pose_model, [image], args)[0]
     hand_frame = make_hand_frame(poses, image, image_path.name, len(hand_frames),
                                  args.hand_score_threshold)
@@ -599,6 +649,8 @@ def process_image(detector, pose_model, image_path, args, hand_frames,
 
 
 def process_video(detector, pose_model, video_path, args, hand_frames, visualizer=None):
+    if visualizer is not None and visualizer.video_path.resolve() == video_path.resolve():
+        raise ValueError("Visualization output must not overwrite the source video.")
     capture = cv2.VideoCapture(str(video_path))
     records = []
     try:
@@ -608,7 +660,6 @@ def process_video(detector, pose_model, video_path, args, hand_frames, visualize
         if not math.isfinite(fps) or fps <= 0:
             raise RuntimeError(f"Invalid video FPS: {video_path}")
         if visualizer is not None:
-            visualizer.video_path = visualizer.directory / f"{video_path.stem}_vis.mp4"
             visualizer.video_fps = args.visualization_fps or fps / args.frame_step
         source_frame = 0
         started = time.time()
@@ -664,6 +715,44 @@ def _attribute_image_path(attribute_dir, entry):
     return path.resolve(), metadata
 
 
+def prefetch_image_batches(selected, decode, batch_size, workers):
+    """Read the next batch during inference, yielding frames in input order."""
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pending = []
+        for offset in range(0, len(selected), batch_size):
+            next_batch = [pool.submit(decode, entry)
+                          for entry in selected[offset:offset + batch_size]]
+            if pending:
+                yield [future.result() for future in pending]
+            pending = next_batch
+        if pending:
+            yield [future.result() for future in pending]
+
+
+def process_image_entries(detector, pose_model, entries, decode, args, label, visualizer=None,
+                          *, group_yolo_by_shape=False):
+    selected = list(enumerate(entries))[::args.frame_step][:args.max_frames]
+    records, hand_frames = [], []
+    started = time.monotonic()
+    for batch in prefetch_image_batches(selected, decode, args.batch_size, args.decode_workers):
+        poses_by_frame = infer_frames(detector, pose_model, [sample[3] for sample in batch], args,
+                                      group_yolo_by_shape=group_yolo_by_shape)
+        for (index, path, metadata, image), poses in zip(batch, poses_by_frame):
+            hand_frame = make_hand_frame(poses, image, path.name, len(hand_frames),
+                                         args.hand_score_threshold)
+            hand_frames.append(hand_frame)
+            if visualizer is not None:
+                visualizer.save_image(image, poses, hand_frame["instances"], path, index)
+            record = {"frame_index": index, "image_timestamp": path.stem,
+                      "image": str(path), "people": serialize_pose_results(poses)}
+            if metadata:
+                record["attribute"] = metadata
+            records.append(record)
+        print(f"[{label}] Processed {len(records)}/{len(selected)} images "
+              f"({len(records) / max(time.monotonic() - started, 1e-6):.2f} FPS)", flush=True)
+    return records, hand_frames
+
+
 def process_attribute_camera(detector, pose_model, attribute_path, attribute, camera, args,
                              visualizer=None):
     cameras = attribute.get("cameras")
@@ -672,34 +761,11 @@ def process_attribute_camera(detector, pose_model, attribute_path, attribute, ca
         raise ValueError(f"attribute.json cameras.{camera} must be a non-empty list.")
 
     def decode(entry):
-        frame_index, raw_entry = entry
+        index, raw_entry = entry
         path, metadata = _attribute_image_path(attribute_path.parent, raw_entry)
-        image = cv2.imread(str(path), cv2.IMREAD_COLOR)
-        if image is None:
-            raise RuntimeError(f"Failed to read image: {path}")
-        return frame_index, path, metadata, image
+        return index, path, metadata, read_image(path)
 
-    selected = list(enumerate(entries))[::args.frame_step][:args.max_frames]
-    records, hand_frames = [], []
-    started = time.monotonic()
-    with ThreadPoolExecutor(max_workers=args.decode_workers) as pool:
-        for offset in range(0, len(selected), args.batch_size):
-            batch = list(pool.map(decode, selected[offset:offset + args.batch_size]))
-            poses_by_frame = infer_frames(detector, pose_model, [sample[3] for sample in batch], args)
-            for (index, path, metadata, image), poses in zip(batch, poses_by_frame):
-                hand_frame = make_hand_frame(poses, image, path.name, len(hand_frames),
-                                             args.hand_score_threshold)
-                hand_frames.append(hand_frame)
-                if visualizer is not None:
-                    visualizer.save_image(image, poses, hand_frame["instances"], path, index)
-                record = {"frame_index": index, "image_timestamp": path.stem,
-                          "image": str(path), "people": serialize_pose_results(poses)}
-                if metadata:
-                    record["attribute"] = metadata
-                records.append(record)
-            print(f"[{camera}] Processed {len(records)}/{len(selected)} images "
-                  f"({len(records) / max(time.monotonic() - started, 1e-6):.2f} FPS)", flush=True)
-    return records, hand_frames
+    return process_image_entries(detector, pose_model, entries, decode, args, camera, visualizer)
 
 
 def write_json(path, payload, *, strict=False):
@@ -718,6 +784,7 @@ def process_attribute_input(detector, pose_model, attribute_path, output_dir, re
         raise ValueError(f"Invalid sensor_id for output directory: {sensor_id!r}")
     output_root = Path(args.output_root).expanduser().resolve() if args.output_root else None
     combined_hands = []
+    with_body = hasattr(pose_model, "body_box_head")
     for camera in args.camera_name:
         suffix = ""
         if args.camera_files_in_episode:
@@ -730,9 +797,12 @@ def process_attribute_input(detector, pose_model, attribute_path, output_dir, re
         else:
             camera_dir = output_dir
         vis_dir = camera_dir / "vis"
+        video_name = "visualization.mp4"
         if args.extension or args.camera_files_in_episode:
             vis_dir /= camera
-        visualizer = PoseVisualizer(vis_dir, args) if args.visualize else None
+            video_name = f"visualization_{camera}.mp4"
+        visualizer = (PoseVisualizer(vis_dir, args, video_path=camera_dir / video_name)
+                      if args.visualize else None)
         try:
             frames, hands = process_attribute_camera(
                 detector, pose_model, attribute_path, attribute, camera, args, visualizer
@@ -747,12 +817,13 @@ def process_attribute_input(detector, pose_model, attribute_path, output_dir, re
         else:
             write_json(camera_dir / f"keypoints{suffix}.json",
                        dict(result, sensor_id=sensor_id, camera_name=camera, items=[item]))
-            write_json(camera_dir / f"hand{suffix}.json", hand_export(hands), strict=True)
+            write_json(camera_dir / f"hand{suffix}.json", hand_export(hands, with_body),
+                       strict=True)
     if args.extension:
         write_json(output_dir / "keypoints.json", dict(
             result, schema_version=3, sensor_id=sensor_id, camera_names=args.camera_name
         ))
-        hands = hand_export([])
+        hands = hand_export([], with_body)
         hands.pop("frames")
         write_json(output_dir / "hand.json", dict(
             hands, camera_names=args.camera_name, items=combined_hands
@@ -783,6 +854,13 @@ def main():
         raise ValueError("--yolo-imgsz must be positive.")
     if args.max_persons <= 0:
         raise ValueError("--max-persons must be positive.")
+    if attribute_path is not None or input_path.is_dir():
+        # Parallel readers already provide concurrency for batch inputs.
+        cv2.setNumThreads(1)
+    if input_path is not None and input_path.is_dir() and device.type == "cuda":
+        # Crop-sized CPU tensor operations otherwise compete with the image readers.
+        if "OMP_NUM_THREADS" not in os.environ and "MKL_NUM_THREADS" not in os.environ:
+            torch.set_num_threads(min(2, torch.get_num_threads()))
     detector = build_yolo_detector(args.yolo_weights)
     pose_model = build_vitpose(args.vitpose_config, args.vitpose_weights, args.device)
     result = {
@@ -822,22 +900,27 @@ def main():
         process_attribute_input(detector, pose_model, attribute_path, output_dir, result, args)
         return
 
-    visualizer = PoseVisualizer(output_dir / "vis", args) if args.visualize else None
+    visualizer = None
+    if args.visualize:
+        video_name = (f"{input_path.stem}_vis.mp4"
+                      if input_path.is_file() and input_path.suffix.lower() in VIDEO_SUFFIXES
+                      else "visualization.mp4")
+        visualizer = PoseVisualizer(output_dir / "vis", args, video_path=output_dir / video_name)
     hand_frames = []
     try:
         if input_path.is_dir():
             images = sorted(path for path in input_path.iterdir() if path.suffix.lower() in IMAGE_SUFFIXES)
             if not images:
                 raise RuntimeError(f"No supported images found in: {input_path}")
+
+            def decode(entry):
+                index, path = entry
+                return index, path, {}, read_image(path)
+
             result["frame_step"] = args.frame_step
-            for index in range(0, len(images), args.frame_step):
-                if args.max_frames is not None and len(result["items"]) >= args.max_frames:
-                    break
-                image_path = images[index]
-                people = process_image(detector, pose_model, image_path, args, hand_frames,
-                                       visualizer, index)
-                result["items"].append({"image": str(image_path), "frame_index": index,
-                                        "image_timestamp": image_path.stem, "people": people})
+            result["items"], hand_frames = process_image_entries(
+                detector, pose_model, images, decode, args, input_path.name, visualizer,
+                group_yolo_by_shape=True)
         elif input_path.suffix.lower() in IMAGE_SUFFIXES:
             people = process_image(detector, pose_model, input_path, args, hand_frames, visualizer)
             result["items"].append({"image": str(input_path), "frame_index": 0,
@@ -852,9 +935,10 @@ def main():
             visualizer.close()
 
     write_json(output_dir / "keypoints.json", result)
-    write_json(output_dir / "hand.json", hand_export(hand_frames), strict=True)
-    if visualizer is not None:
-        print(f"Saved visualizations: {visualizer.directory}")
+    write_json(output_dir / "hand.json",
+               hand_export(hand_frames, hasattr(pose_model, "body_box_head")), strict=True)
+    if visualizer is not None and visualizer.image_names:
+        print(f"Saved visualization images: {visualizer.directory}")
 
 
 if __name__ == "__main__":

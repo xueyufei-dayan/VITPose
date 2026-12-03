@@ -41,6 +41,10 @@ class TopDown(BasePose):
             None preserves the backbone's default training behavior.
         hand_detection_head (dict | None): Optional left/right hand box head
             sharing backbone features with the body keypoint head.
+        train_hand_only (bool): Freeze body keypoint and joint truncation heads
+            and train the box heads without keypoint losses.
+        body_box_head (dict | None): Optional regression head for one egobody
+            box per person crop.
     """
 
     def __init__(self,
@@ -53,7 +57,9 @@ class TopDown(BasePose):
                  loss_pose=None,
                  truncation_head=None,
                  backbone_trainable_blocks=None,
-                 hand_detection_head=None):
+                 hand_detection_head=None,
+                 train_hand_only=False,
+                 body_box_head=None):
         super().__init__()
         self.fp16_enabled = False
 
@@ -111,6 +117,15 @@ class TopDown(BasePose):
                 'box_loss_weight', 1.0)
             self.hand_detection_truncation_weight = hand_detection_head.get(
                 'truncation_loss_weight', 1.0)
+        if body_box_head is not None:
+            hidden = body_box_head.get('hidden_channels', 128)
+            self.body_box_head = nn.Sequential(
+                nn.Conv2d(body_box_head['in_channels'], hidden, 1), nn.GELU(),
+                nn.AdaptiveAvgPool2d((4, 3)), nn.Flatten(),
+                nn.Linear(hidden * 12, hidden), nn.GELU(), nn.Linear(hidden, 4))
+            nn.init.zeros_(self.body_box_head[-1].weight)
+            nn.init.zeros_(self.body_box_head[-1].bias)
+            self.body_box_loss_weight = body_box_head.get('loss_weight', 1.)
 
         self.init_weights(pretrained=pretrained)
         self.backbone_trainable_blocks = backbone_trainable_blocks
@@ -133,9 +148,23 @@ class TopDown(BasePose):
             self.truncation_loss_weight = truncation_head.get('loss_weight', 1.)
             self.truncation_joints = truncation_head.get(
                 'joint_indices', list(range(truncation_head.get('num_joints', 17))))
+        self.train_hand_only = train_hand_only
+        if train_hand_only:
+            if hand_detection_head is None:
+                raise ValueError('train_hand_only requires a hand detection head')
+            for name in ('keypoint_head', 'truncation_head'):
+                head = getattr(self, name, None)
+                if head is not None:
+                    head.requires_grad_(False)
+                    head.eval()
 
     def train(self, mode=True):
         super().train(mode)
+        if self.train_hand_only:
+            for name in ('keypoint_head', 'truncation_head'):
+                head = getattr(self, name, None)
+                if head is not None:
+                    head.eval()
         if self.backbone_trainable_blocks is not None:
             self.backbone.eval()
             if mode and self.backbone_trainable_blocks:
@@ -194,6 +223,28 @@ class TopDown(BasePose):
         half_size = boxes[..., 2:] * 0.5
         return torch.cat((boxes[..., :2] - half_size,
                           boxes[..., :2] + half_size), dim=-1)
+
+    def _body_box_prediction(self, features):
+        if isinstance(features, (list, tuple)):
+            features = features[-1]
+        raw = self.body_box_head(features).float()
+        return torch.cat((raw[:, :2] + 0.5, F.softplus(raw[:, 2:])), dim=1)
+
+    @staticmethod
+    def _decode_crop_boxes(boxes, img_metas, image_size, use_udp=True):
+        """Map normalized crop CXCYWH boxes back to image-space XYXY."""
+        centers = np.asarray([meta['center'] for meta in img_metas],
+                             dtype=np.float32)[:, None, :]
+        crop_sizes = np.asarray([meta['scale'] for meta in img_metas],
+                                dtype=np.float32)[:, None, :] * 200.0
+        size = np.asarray(image_size, dtype=np.float32)
+        # UDP maps the crop to [0, size - 1], while targets divide by size.
+        pixel_scale = crop_sizes / (size - int(use_udp)) * size
+        origin = centers - crop_sizes * 0.5
+        half = boxes[..., 2:] * 0.5
+        return np.concatenate(((boxes[..., :2] - half) * pixel_scale + origin,
+                               (boxes[..., :2] + half) * pixel_scale + origin),
+                              axis=-1)
 
     def _hand_detection_loss(self, logits, boxes, box_target, labels,
                              box_valid=None, truncation_logits=None,
@@ -356,27 +407,22 @@ class TopDown(BasePose):
 
     def forward_train(self, img, target, target_weight, img_metas, **kwargs):
         """Defines the computation performed at every call when training."""
-        output = self.backbone(img)
+        features = self.backbone(img)
         if self.with_neck:
-            output = self.neck(output)
-        features = output
-        truncation_logits = (self._truncation_logits(output)
-                             if hasattr(self, 'truncation_head') else None)
-        if self.with_keypoint:
-            output = self.keypoint_head(output)
+            features = self.neck(features)
 
-        # if return loss
         losses = dict()
-        if truncation_logits is not None:
-            losses['truncation_loss'] = self.truncation_loss_weight * (
-                self._truncation_loss(truncation_logits, img_metas))
-        if self.with_keypoint:
-            keypoint_losses = self.keypoint_head.get_loss(
-                output, target, target_weight)
-            losses.update(keypoint_losses)
-            keypoint_accuracy = self.keypoint_head.get_accuracy(
-                output, target, target_weight)
-            losses.update(keypoint_accuracy)
+        if not self.train_hand_only:
+            if hasattr(self, 'truncation_head'):
+                logits = self._truncation_logits(features)
+                losses['truncation_loss'] = self.truncation_loss_weight * (
+                    self._truncation_loss(logits, img_metas))
+            if self.with_keypoint:
+                output = self.keypoint_head(features)
+                losses.update(self.keypoint_head.get_loss(
+                    output, target, target_weight))
+                losses.update(self.keypoint_head.get_accuracy(
+                    output, target, target_weight))
 
         hand_box_target = kwargs.get('hand_box_target')
         hand_label = kwargs.get('hand_label')
@@ -385,6 +431,8 @@ class TopDown(BasePose):
         if (hand_box_target is None) != (hand_label is None):
             raise ValueError('hand_box_target and hand_label must be '
                              'provided together')
+        if self.train_hand_only and hand_box_target is None:
+            raise ValueError('train_hand_only requires hand box targets and labels')
         if hand_box_valid is not None and hand_box_target is None:
             raise ValueError('hand_box_valid requires hand_box_target and '
                              'hand_label')
@@ -396,6 +444,13 @@ class TopDown(BasePose):
                     hand_logits, hand_boxes, hand_box_target, hand_label,
                     hand_box_valid, hand_truncation_logits,
                     hand_truncation_target))
+        if hasattr(self, 'body_box_head'):
+            body_box = self._body_box_prediction(features)
+            target = kwargs['body_box_target'].to(body_box)
+            valid = kwargs['body_box_valid'].to(body_box)
+            error = F.l1_loss(body_box, target, reduction='none').mean(dim=1)
+            mean_error = (error * valid).sum() / valid.sum().clamp(min=1)
+            losses['body_box_l1_loss'] = self.body_box_loss_weight * mean_error
 
         return losses
 
@@ -418,6 +473,8 @@ class TopDown(BasePose):
                 features, flip_pairs=None)
         hand_predictions = (self._hand_predictions(features)
                             if hasattr(self, 'hand_lateral') else None)
+        body_box = (self._body_box_prediction(features)
+                    if hasattr(self, 'body_box_head') else None)
 
         if self.test_cfg.get('flip_test', True):
             img_flipped = img.flip(3)
@@ -446,6 +503,10 @@ class TopDown(BasePose):
                     (hand_predictions[1] + flipped_boxes) * 0.5,
                     (hand_predictions[2] +
                      flipped_truncation_logits[:, [1, 0]]) * 0.5)
+            if body_box is not None:
+                flipped_body = self._body_box_prediction(features_flipped)
+                flipped_body[:, 0] = (img_width - 1) / img_width - flipped_body[:, 0]
+                body_box = (body_box + flipped_body) * 0.5
 
         if self.with_keypoint:
             # The UDP decoder uses OpenCV, which requires float32 or float64 heatmaps.
@@ -475,28 +536,17 @@ class TopDown(BasePose):
             hand_scores = hand_logits.sigmoid().detach().cpu().numpy()
             hand_truncation_scores = (
                 hand_truncation_logits.sigmoid().detach().cpu().numpy())
-            centers = np.asarray([meta['center'] for meta in img_metas],
-                                 dtype=np.float32)[:, None, :]
-            crop_sizes = np.asarray([meta['scale'] for meta in img_metas],
-                                    dtype=np.float32)[:, None, :] * 200.0
-            # hand_boxes are normalized by image_size in TopDownAffine. With
-            # UDP, the affine transform spans image_size - 1 pixels, so invert
-            # the normalization and map crop-top-left coordinates back around
-            # the crop center (same convention as transform_preds).
-            udp_scale = np.asarray([img_width, img_height],
-                                   dtype=np.float32)
-            crop_scale = crop_sizes / (udp_scale - 1.0)
-            crop_origin = centers - crop_sizes * 0.5
             result['hand_detections'] = {
-                'boxes': np.concatenate((
-                    (hand_boxes[..., :2] - hand_boxes[..., 2:] * 0.5) *
-                    (crop_scale * udp_scale) + crop_origin,
-                    (hand_boxes[..., :2] + hand_boxes[..., 2:] * 0.5) *
-                    (crop_scale * udp_scale) + crop_origin), axis=-1),
+                'boxes': self._decode_crop_boxes(
+                    hand_boxes, img_metas, (img_width, img_height)),
                 'scores': hand_scores,
                 'truncation_scores': hand_truncation_scores,
                 'truncated': (hand_truncation_scores >= 0.5).astype(np.int64),
                 'labels': np.tile(np.array([0, 1]), (len(img_metas), 1))}
+        if body_box is not None:
+            result['body_boxes'] = self._decode_crop_boxes(
+                body_box.detach().cpu().numpy()[:, None, :], img_metas,
+                (img_width, img_height), self.test_cfg.get('use_udp', False))[:, 0]
 
         return result
 
